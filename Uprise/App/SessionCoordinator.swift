@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 import SwiftUI
 #if canImport(AgentCore)
 import AgentCore
@@ -19,11 +20,39 @@ import Presentation
 #endif
 
 /// Central `@MainActor` coordinator orchestrating all Uprise subsystems:
-/// Permissions, Power Assertions, KillSwitchTap, ScreenStreamer, RegionZoomer, MicStreamer,
-/// InputSynthesizer, AccessibilityInspector, SystemNavigator, SafetyGate, ExecutionLoop,
-/// GeminiLiveClient, DynamicMCPHost, AntigravityMCPServer, and Two-Window + DynaMac HUD.
+/// - Default Zero-API-Key Mode: Local Antigravity Pro (`~/.gemini/bin/agy`) or Antigravity App/IDE relay + On-Device Apple Speech Recognition!
+/// - Optional Gemini Live WSS Mode (if user chooses to provide `GEMINI_API_KEY`).
+/// - Permissions, Power Assertions, KillSwitchTap, ScreenStreamer, RegionZoomer, InputSynthesizer,
+///   AccessibilityInspector, SystemNavigator, SafetyGate, ExecutionLoop, DynamicMCPHost, AntigravityMCPServer, and Two-Window + DynaMac HUD.
 @MainActor
 public final class SessionCoordinator: ObservableObject {
+    @Published public var aiBackendMode: AIBackendMode {
+        didSet {
+            UserDefaults.standard.set(aiBackendMode.rawValue, forKey: Keys.backendMode)
+            reconfigureVoicePipeline()
+        }
+    }
+
+    @Published public var desktopRelayTarget: AntigravityDesktopTarget {
+        didSet {
+            UserDefaults.standard.set(desktopRelayTarget.rawValue, forKey: Keys.relayTarget)
+        }
+    }
+
+    @Published public var antigravityModelName: String {
+        didSet {
+            UserDefaults.standard.set(antigravityModelName, forKey: Keys.antigravityModel)
+            antigravityBridge.setPreferredModel(antigravityModelName)
+        }
+    }
+
+    @Published public var speechLocale: SpeechLocaleOption {
+        didSet {
+            UserDefaults.standard.set(speechLocale.rawValue, forKey: Keys.speechLocale)
+            voiceRecognizer.setLocale(speechLocale)
+        }
+    }
+
     @Published public var executionProfile: ExecutionProfile {
         didSet {
             UserDefaults.standard.set(executionProfile.rawValue, forKey: Keys.profile)
@@ -35,6 +64,7 @@ public final class SessionCoordinator: ObservableObject {
         didSet {
             UserDefaults.standard.set(voiceInputMode.rawValue, forKey: Keys.voiceMode)
             micStreamer.setMode(voiceInputMode)
+            voiceRecognizer.setMode(voiceInputMode)
         }
     }
 
@@ -73,8 +103,15 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var hasPausedProject: Bool = false
     @Published public private(set) var currentMode: ExecutionMode = .quick
     @Published public private(set) var lastStatusSummary: String = "Hazır"
+    @Published public private(set) var liveVoiceTranscript: String = ""
     @Published public private(set) var connectedMCPServers: [ConnectedMCPServerInfo] = []
     @Published public private(set) var trustedCatalog: [TrustedMCPCatalogEntry] = []
+    @Published public private(set) var localAntigravityStatus = LocalAntigravityStatus(
+        cliPath: nil,
+        hasAntigravityApp: false,
+        hasAntigravityIDE: false,
+        isUpriseMCPRegistered: false
+    )
 
     public let permissionManager = PermissionManager()
     public let secretStore = KeychainSecretStore()
@@ -85,12 +122,14 @@ public final class SessionCoordinator: ObservableObject {
     private let screenStreamer = ScreenStreamer()
     private let regionZoomer: RegionZoomer
     private let micStreamer: MicStreamer
+    private let voiceRecognizer: VoiceCommandRecognizer
     private let inputSynthesizer: InputSynthesizer
     private let accessibilityInspector: AccessibilityInspector
     private let systemNavigator: SystemNavigator
     private let hudBridge = HUDStateBridge()
     private let safetyGate: SafetyGate
     private let geminiClient: GeminiLiveClient
+    private let antigravityBridge = AntigravityBridgeClient()
     private let dynamicMCPHost: DynamicMCPHost
     private let antigravityMCPServer: AntigravityMCPServer
 
@@ -101,6 +140,10 @@ public final class SessionCoordinator: ObservableObject {
     private var didBootstrap = false
 
     private enum Keys {
+        static let backendMode = "uprise.aiBackendMode"
+        static let relayTarget = "uprise.desktopRelayTarget"
+        static let antigravityModel = "uprise.antigravityModel"
+        static let speechLocale = "uprise.speechLocale"
         static let profile = "uprise.executionProfile"
         static let voiceMode = "uprise.voiceMode"
         static let cursorSpeed = "uprise.cursorSpeed"
@@ -110,6 +153,13 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public init() {
+        let savedBackend = UserDefaults.standard.string(forKey: Keys.backendMode)
+            .flatMap(AIBackendMode.init(rawValue:)) ?? .antigravityPro
+        let savedRelay = UserDefaults.standard.string(forKey: Keys.relayTarget)
+            .flatMap(AntigravityDesktopTarget.init(rawValue:)) ?? .antigravityApp
+        let savedAgyModel = UserDefaults.standard.string(forKey: Keys.antigravityModel) ?? "Varsayılan (Antigravity Pro)"
+        let savedLocale = UserDefaults.standard.string(forKey: Keys.speechLocale)
+            .flatMap(SpeechLocaleOption.init(rawValue:)) ?? .turkish
         let savedProfile = UserDefaults.standard.string(forKey: Keys.profile)
             .flatMap(ExecutionProfile.init(rawValue:)) ?? .normal
         let savedVoice = UserDefaults.standard.string(forKey: Keys.voiceMode)
@@ -119,6 +169,10 @@ public final class SessionCoordinator: ObservableObject {
         let savedEndpoint = UserDefaults.standard.string(forKey: Keys.customEndpoint) ?? ""
         let savedWorkspace = UserDefaults.standard.string(forKey: Keys.workspacePath) ?? ""
 
+        self.aiBackendMode = savedBackend
+        self.desktopRelayTarget = savedRelay
+        self.antigravityModelName = savedAgyModel
+        self.speechLocale = savedLocale
         self.executionProfile = savedProfile
         self.voiceInputMode = savedVoice
         self.cursorSpeed = savedSpeed
@@ -128,6 +182,7 @@ public final class SessionCoordinator: ObservableObject {
 
         self.regionZoomer = RegionZoomer(screenStreamer: screenStreamer, mapper: mapper)
         self.micStreamer = MicStreamer(mode: savedVoice)
+        self.voiceRecognizer = VoiceCommandRecognizer(mode: savedVoice, locale: savedLocale)
         self.safetyGate = SafetyGate(profile: savedProfile, hudBridge: hudBridge)
         self.inputSynthesizer = InputSynthesizer(
             mapper: mapper,
@@ -144,6 +199,7 @@ public final class SessionCoordinator: ObservableObject {
             ),
             secretStore: secretStore
         )
+        self.antigravityBridge.setPreferredModel(savedAgyModel)
         self.dynamicMCPHost = DynamicMCPHost(safetyGate: safetyGate)
         self.antigravityMCPServer = AntigravityMCPServer(
             screenStreamer: screenStreamer,
@@ -157,7 +213,7 @@ public final class SessionCoordinator: ObservableObject {
         self.trustedCatalog = dynamicMCPHost.catalog
     }
 
-    /// Initializes HUD windows, SCContentFilter exclusions, KillSwitchTap, HUD IPC bridge, and MCP hosts.
+    /// Initializes HUD windows, SCContentFilter exclusions, KillSwitchTap, Voice Recognizer, Antigravity detection, and MCP hosts.
     public func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
@@ -218,21 +274,61 @@ public final class SessionCoordinator: ObservableObject {
                     }
                 },
                 onPushToTalkChanged: { [weak self] pressed in
-                    self?.micStreamer.setPushToTalkActive(pressed)
-                    if pressed {
-                        self?.hudBridge.publish(.listening(level: 0.15))
-                    } else {
-                        Task { @MainActor [weak self] in
-                            if self?.isTaskRunning == false {
-                                self?.hudBridge.publish(.idle)
-                            }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if self.aiBackendMode == .geminiLiveAPI {
+                            self.micStreamer.setPushToTalkActive(pressed)
+                        } else {
+                            self.voiceRecognizer.setPushToTalkActive(pressed)
+                        }
+                        if pressed {
+                            self.hudBridge.publish(.listening(level: 0.18))
+                        } else if !self.isTaskRunning && self.liveVoiceTranscript.isEmpty {
+                            self.hudBridge.publish(.idle)
                         }
                     }
                 }
             )
         )
 
-        // 4. Wire MicStreamer -> GeminiLiveClient realtime 16 kHz PCM stream + HUD meter
+        // 4A. Wire On-Device VoiceCommandRecognizer (Zero API Key — default for Antigravity Pro & App/IDE Relay!)
+        voiceRecognizer.updateCallbacks(
+            VoiceCommandRecognizer.Callbacks(
+                onPartialTranscript: { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.liveVoiceTranscript = partial
+                        self.hudBridge.publish(.shortStatus("🎙️ \(partial)"))
+                    }
+                },
+                onFinalTranscript: { [weak self] transcript in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.liveVoiceTranscript = ""
+                        self.submitTextCommand(transcript)
+                    }
+                },
+                onAudioLevel: { [weak self] level, active in
+                    guard active else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.liveVoiceTranscript.isEmpty else { return }
+                        self.hudBridge.publish(.listening(level: level))
+                    }
+                },
+                onVADSuppressionChanged: { [weak self] suppressed in
+                    Task { @MainActor [weak self] in
+                        self?.isVADSuppressedByMedia = suppressed
+                    }
+                },
+                onError: { [weak self] errMsg in
+                    Task { @MainActor [weak self] in
+                        self?.hudBridge.publish(.shortStatus(errMsg))
+                    }
+                }
+            )
+        )
+
+        // 4B. Wire Raw 16 kHz PCM MicStreamer (used only when Gemini Live WebSocket API mode is chosen)
         micStreamer.updateCallbacks(
             MicStreamer.Callbacks(
                 onPCMChunk: { [geminiClient] pcmData in
@@ -269,45 +365,74 @@ public final class SessionCoordinator: ObservableObject {
         // 7. Start localhost Antigravity MCP JSON-RPC endpoint (127.0.0.1:47891)
         _ = antigravityMCPServer.startLocalhostServer()
 
-        // 8. Refresh TCC permissions & start hardware listeners if granted
+        // 8. Detect local Antigravity Pro CLI / App / IDE installation (zero API key!)
+        self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
+
+        // 9. Refresh TCC permissions & start hardware listeners if granted
         let perms = await permissionManager.refreshPermissions()
         if perms.accessibility {
             _ = killSwitch.start()
         }
-        if perms.microphone {
-            startMicrophoneIfPermitted()
-        }
+        reconfigureVoicePipeline()
 
-        let hasAPIKey = !(secretStore.readGeminiAPIKey() ?? "").isEmpty
         if !perms.allGranted {
             hudBridge.publish(.shortStatus("Uprise hazır — eksik izinler için sihirbaz açılıyor"))
-        } else if !hasAPIKey {
-            hudBridge.publish(.shortStatus("Uprise hazır — GEMINI_API_KEY bekleniyor"))
+        } else if aiBackendMode == .antigravityPro && localAntigravityStatus.cliPath != nil {
+            hudBridge.publish(.shortStatus("Uprise hazır — Antigravity Pro bağlı (Sağ Option ile konuşun)"))
+        } else if aiBackendMode == .antigravityAppRelay {
+            hudBridge.publish(.shortStatus("Uprise hazır — \(desktopRelayTarget.rawValue) sesli aktarım aktif"))
         } else {
             hudBridge.publish(.shortStatus("Uprise hazır"))
         }
     }
 
+    /// API key is NEVER required unless the user explicitly selected optional Gemini Live API mode!
     public var needsInitialSetup: Bool {
-        !permissionManager.status.allGranted || (secretStore.readGeminiAPIKey() ?? "").isEmpty
+        if !permissionManager.status.allGranted {
+            return true
+        }
+        if aiBackendMode.requiresAPIKey && (secretStore.readGeminiAPIKey() ?? "").isEmpty {
+            return true
+        }
+        return false
     }
 
     public func refreshPermissionsAndServices() async {
         let perms = await permissionManager.refreshPermissions()
+        self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
         if perms.accessibility && !killSwitch.isRunning {
             _ = killSwitch.start()
         }
-        if perms.microphone && !isMicRunning {
-            startMicrophoneIfPermitted()
+        reconfigureVoicePipeline()
+    }
+
+    /// Registers Uprise (`--mcp-stdio`) directly into the user's local Antigravity (`agy mcp add uprise ...`).
+    public func registerUpriseMCPInAntigravity() async -> String {
+        let execPath = Bundle.main.executablePath ?? "/Applications/Uprise.app/Contents/MacOS/Uprise"
+        do {
+            let msg = try await AntigravityBridgeClient.registerUpriseAsMCPServer(executablePath: execPath)
+            self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
+            hudBridge.publish(.shortStatus("Uprise, Antigravity MCP olarak bağlandı."))
+            return msg
+        } catch {
+            return error.localizedDescription
         }
     }
 
-    /// Runs a user text command through ExecutionLoop with PowerAssertion protection.
+    public func resetAntigravityConversation() {
+        antigravityBridge.resetConversation()
+        hudBridge.publish(.shortStatus("Yeni Antigravity sohbeti başlatıldı."))
+    }
+
+    /// Runs a spoken or typed user command through the selected backend:
+    /// - `.antigravityPro`: local signed-in Antigravity Pro (`agy`, zero API key!)
+    /// - `.antigravityAppRelay`: directly relays speech/text into local Antigravity or Antigravity IDE window!
+    /// - `.geminiLiveAPI`: direct Gemini Live WebSocket ExecutionLoop!
     public func submitTextCommand(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // If waiting on a pending approval card, allow text reply as approval/denial too!
+        // If waiting on a pending approval card, allow spoken/typed confirmation or denial.
         if safetyGate.handleVoiceTranscriptForPendingApproval(trimmed) {
             return
         }
@@ -319,37 +444,13 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
 
-        activeTask?.cancel()
-        killSwitch.clearHalt()
-        isTaskRunning = true
-        lastStatusSummary = "Çalışıyor..."
-        powerManager.acquire(reason: "Uprise görev yürütülüyor: \(trimmed.prefix(40))")
-
-        let loop = buildExecutionLoop()
-        self.executionLoop = loop
-
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.powerManager.release()
-                    self?.isTaskRunning = false
-                }
-            }
-
-            do {
-                if !self.screenStreamer.isStreaming && self.permissionManager.status.screenRecording {
-                    try? await self.screenStreamer.startStreaming()
-                }
-                let outcome = try await loop.run(prompt: trimmed)
-                self.currentMode = outcome.mode
-                self.hasPausedProject = (outcome.pausedWithCheckpoint != nil)
-                self.antigravityMCPServer.setActiveLedger(loop.currentLedger)
-                self.lastStatusSummary = outcome.completedNormally ? "Tamamlandı" : "Duraklatıldı"
-            } catch {
-                self.lastStatusSummary = "Hata: \(error.localizedDescription)"
-                self.hudBridge.publish(.longNote(title: "Uprise Hatası", markdown: error.localizedDescription))
-            }
+        switch aiBackendMode {
+        case .antigravityPro:
+            runWithAntigravityPro(prompt: trimmed)
+        case .antigravityAppRelay:
+            runWithAntigravityAppRelay(prompt: trimmed)
+        case .geminiLiveAPI:
+            runWithGeminiLiveLoop(prompt: trimmed)
         }
     }
 
@@ -384,6 +485,7 @@ public final class SessionCoordinator: ObservableObject {
     /// Immediately trips the atomic Kill Switch (same path as hardware Double-Esc).
     public func emergencyStop() {
         killSwitch.tripManually()
+        antigravityBridge.cancelRunningTurn()
         Task { @MainActor [weak self] in
             await self?.handleKillSwitchTriggered(reason: "Acil Durdurma")
         }
@@ -391,11 +493,15 @@ public final class SessionCoordinator: ObservableObject {
 
     public func toggleMicrophone() {
         if !isMicRunning {
-            startMicrophoneIfPermitted()
+            reconfigureVoicePipeline()
         }
-        isToggleMicListening = micStreamer.toggleListening()
+        if aiBackendMode == .geminiLiveAPI {
+            isToggleMicListening = micStreamer.toggleListening()
+        } else {
+            isToggleMicListening = voiceRecognizer.toggleListening()
+        }
         if isToggleMicListening {
-            hudBridge.publish(.listening(level: 0.1))
+            hudBridge.publish(.listening(level: 0.12))
         } else if !isTaskRunning {
             hudBridge.publish(.idle)
         }
@@ -418,9 +524,11 @@ public final class SessionCoordinator: ObservableObject {
 
     public func shutdown() async {
         activeTask?.cancel()
+        antigravityBridge.cancelRunningTurn()
         powerManager.release()
         killSwitch.stop()
         micStreamer.stop()
+        voiceRecognizer.stop()
         await screenStreamer.stopStreaming()
         await dynamicMCPHost.stopAllServers()
         await geminiClient.disconnect()
@@ -428,7 +536,176 @@ public final class SessionCoordinator: ObservableObject {
         hudBridge.stop()
     }
 
-    // MARK: - Private
+    // MARK: - Execution Modes
+
+    private func runWithAntigravityPro(prompt: String) {
+        activeTask?.cancel()
+        antigravityBridge.cancelRunningTurn()
+        killSwitch.clearHalt()
+        killSwitch.setAgentActive(true)
+        isTaskRunning = true
+        lastStatusSummary = "Antigravity Pro çalışıyor..."
+        powerManager.acquire(reason: "Uprise → Antigravity Pro görevi")
+        hudBridge.publish(.shortStatus("Antigravity'ye iletildi..."))
+
+        let profile = executionProfile
+        let workDir = workspacePath
+        let bridge = antigravityBridge
+        let hud = hudBridge
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.killSwitch.setAgentActive(false)
+                    self?.powerManager.release()
+                    self?.isTaskRunning = false
+                }
+            }
+
+            // Capture optional read-only screen + AX snapshot so Antigravity knows what's on screen right now.
+            var screenshotPath: String?
+            if self.permissionManager.status.screenRecording,
+               let frame = try? await self.screenStreamer.captureForcedFrame() {
+                let ctxDir = URL(fileURLWithPath: NSHomeDirectory())
+                    .appendingPathComponent(".uprise/live_context", isDirectory: true)
+                try? FileManager.default.createDirectory(at: ctxDir, withIntermediateDirectories: true)
+                let fileURL = ctxDir.appendingPathComponent("latest_screen.jpg")
+                try? frame.jpegData.write(to: fileURL, options: .atomic)
+                screenshotPath = fileURL.path
+            }
+            let axSummary = self.accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 25)
+
+            do {
+                let streamedAccumulator = OSAllocatedUnfairLock(initialState: "")
+                let finalResponse = try await bridge.runPrompt(
+                    prompt,
+                    profile: profile,
+                    workspaceDirectory: workDir.isEmpty ? nil : workDir,
+                    screenshotPath: screenshotPath,
+                    accessibilitySummary: axSummary,
+                    onTextDelta: { delta in
+                        let current = streamedAccumulator.withLock { acc -> String in
+                            acc += delta
+                            return acc
+                        }
+                        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        if trimmed.count <= 120 && !trimmed.contains("\n") {
+                            hud.publish(.shortStatus(trimmed))
+                        } else {
+                            hud.publish(.longNote(title: "Antigravity Pro", markdown: trimmed))
+                        }
+                    }
+                )
+
+                let trimmedFinal = finalResponse.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedFinal.count <= 120 && !trimmedFinal.contains("\n") {
+                    hud.publish(.shortStatus(trimmedFinal))
+                } else {
+                    hud.publish(.longNote(title: "Antigravity Pro", markdown: trimmedFinal))
+                }
+                self.lastStatusSummary = "Antigravity tamamladı"
+            } catch {
+                self.lastStatusSummary = "Hata: \(error.localizedDescription)"
+                hud.publish(.longNote(title: "Antigravity Bağlantı Hatası", markdown: error.localizedDescription))
+            }
+        }
+    }
+
+    private func runWithAntigravityAppRelay(prompt: String) {
+        activeTask?.cancel()
+        killSwitch.clearHalt()
+        isTaskRunning = true
+        let target = desktopRelayTarget
+        lastStatusSummary = "\(target.rawValue) uygulamasına aktarılıyor..."
+        hudBridge.publish(.shortStatus("\(target.rawValue) uygulamasına gönderiliyor..."))
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isTaskRunning = false
+                }
+            }
+            do {
+                let msg = try await AntigravityBridgeClient.relayPromptToDesktopApp(
+                    prompt,
+                    target: target,
+                    systemNavigator: self.systemNavigator,
+                    inputSynthesizer: self.inputSynthesizer
+                )
+                self.lastStatusSummary = msg
+                self.hudBridge.publish(.shortStatus(msg))
+            } catch {
+                self.lastStatusSummary = "Aktarım hatası: \(error.localizedDescription)"
+                self.hudBridge.publish(.longNote(title: "Antigravity Aktarım Hatası", markdown: error.localizedDescription))
+            }
+        }
+    }
+
+    private func runWithGeminiLiveLoop(prompt: String) {
+        activeTask?.cancel()
+        killSwitch.clearHalt()
+        isTaskRunning = true
+        lastStatusSummary = "Gemini Live çalışıyor..."
+        powerManager.acquire(reason: "Uprise görev yürütülüyor: \(prompt.prefix(40))")
+
+        let loop = buildExecutionLoop()
+        self.executionLoop = loop
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.powerManager.release()
+                    self?.isTaskRunning = false
+                }
+            }
+
+            do {
+                if !self.screenStreamer.isStreaming && self.permissionManager.status.screenRecording {
+                    try? await self.screenStreamer.startStreaming()
+                }
+                let outcome = try await loop.run(prompt: prompt)
+                self.currentMode = outcome.mode
+                self.hasPausedProject = (outcome.pausedWithCheckpoint != nil)
+                self.antigravityMCPServer.setActiveLedger(loop.currentLedger)
+                self.lastStatusSummary = outcome.completedNormally ? "Tamamlandı" : "Duraklatıldı"
+            } catch {
+                self.lastStatusSummary = "Hata: \(error.localizedDescription)"
+                self.hudBridge.publish(.longNote(title: "Uprise Hatası", markdown: error.localizedDescription))
+            }
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func reconfigureVoicePipeline() {
+        // Never run two conflicting AVAudioEngine taps simultaneously.
+        micStreamer.stop()
+        voiceRecognizer.stop()
+        isMicRunning = false
+        isToggleMicListening = false
+
+        guard permissionManager.status.microphone else { return }
+
+        if aiBackendMode == .geminiLiveAPI {
+            do {
+                try micStreamer.start()
+                isMicRunning = true
+            } catch {
+                isMicRunning = false
+            }
+        } else {
+            do {
+                try voiceRecognizer.start()
+                isMicRunning = true
+            } catch {
+                isMicRunning = false
+            }
+        }
+    }
 
     private func buildExecutionLoop() -> ExecutionLoop {
         let workDirURL: URL? = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -451,8 +728,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func handleKillSwitchTriggered(reason: String) async {
-        // Release sleep/App Nap assertions immediately on Kill Switch.
         powerManager.release()
+        antigravityBridge.cancelRunningTurn()
         annotationWindow?.clearAnnotations()
         lastStatusSummary = reason
 
@@ -465,15 +742,6 @@ public final class SessionCoordinator: ObservableObject {
         }
         activeTask?.cancel()
         isTaskRunning = false
-    }
-
-    private func startMicrophoneIfPermitted() {
-        do {
-            try micStreamer.start()
-            isMicRunning = true
-        } catch {
-            isMicRunning = false
-        }
     }
 
     private func syncBackendConfig() {

@@ -8,13 +8,12 @@
     "development": "tr",
     "supported": [
       "Base",
-      "tr",
       "en",
     ],
   },
   "files": [
     { "kind": "folder", "path": "Uprise", "target-membership": [ "Uprise" ] },
-    { "kind": "folder", "path": "Config", "target-membership": [] },
+    { "kind": "folder", "path": "Config" },
     {
       "kind": "group",
       "name": "Products",

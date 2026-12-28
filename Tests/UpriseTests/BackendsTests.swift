@@ -153,4 +153,36 @@ struct BackendsTests {
             _ = try await task.value
         }
     }
+
+    @Test("AntigravityBridgeClient parses stream-json init, text deltas, result, and error events with zero API key")
+    func antigravityStreamJSONParsing() throws {
+        let initLine = Data("""
+        {"event":"init","conversation_id":"conv-123","init":{"model":"Gemini Helium (Low)"}}
+        """.utf8)
+        #expect(
+            AntigravityBridgeClient.parseStreamJSONLine(initLine)
+                == .initialized(conversationID: "conv-123", model: "Gemini Helium (Low)")
+        )
+
+        let deltaLine = Data("""
+        {"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Tamam, yapıyorum."}}
+        """.utf8)
+        #expect(AntigravityBridgeClient.parseStreamJSONLine(deltaLine) == .textDelta("Tamam, yapıyorum."))
+
+        let resultLine = Data("""
+        {"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"İşlem tamamlandı."}}
+        """.utf8)
+        #expect(
+            AntigravityBridgeClient.parseStreamJSONLine(resultLine)
+                == .completed(conversationID: "conv-123", response: "İşlem tamamlandı.")
+        )
+
+        let errLine = Data("""
+        {"event":"result","result":{"conversation_id":"","status":"ERROR","error":"Oturum hatası"}}
+        """.utf8)
+        #expect(AntigravityBridgeClient.parseStreamJSONLine(errLine) == .failed("Oturum hatası"))
+        #expect(AIBackendMode.antigravityPro.requiresAPIKey == false)
+        #expect(AIBackendMode.antigravityAppRelay.requiresAPIKey == false)
+        #expect(AIBackendMode.geminiLiveAPI.requiresAPIKey == true)
+    }
 }

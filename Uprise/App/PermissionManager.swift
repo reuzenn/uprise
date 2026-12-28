@@ -4,21 +4,34 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
+import Speech
 
 /// Snapshot of macOS TCC permissions required by Uprise.
 public struct PermissionStatusSnapshot: Sendable, Equatable {
     public let screenRecording: Bool
     public let accessibility: Bool
     public let microphone: Bool
+    public let speechRecognition: Bool
 
-    public init(screenRecording: Bool, accessibility: Bool, microphone: Bool) {
+    public init(
+        screenRecording: Bool,
+        accessibility: Bool,
+        microphone: Bool,
+        speechRecognition: Bool = false
+    ) {
         self.screenRecording = screenRecording
         self.accessibility = accessibility
         self.microphone = microphone
+        self.speechRecognition = speechRecognition
     }
 
     public var allGranted: Bool {
-        screenRecording && accessibility && microphone
+        screenRecording && accessibility && microphone && speechRecognition
+    }
+
+    /// Core voice-listening permissions needed even in pure Voice → Antigravity mode.
+    public var voicePermissionsGranted: Bool {
+        microphone && speechRecognition
     }
 }
 
@@ -26,17 +39,19 @@ public struct PermissionStatusSnapshot: Sendable, Equatable {
 /// 1. Screen Recording (`CGPreflightScreenCaptureAccess` + real `SCShareableContent` verification)
 /// 2. Accessibility (`AXIsProcessTrustedWithOptions`)
 /// 3. Microphone (`AVCaptureDevice`)
+/// 4. Speech Recognition (`SFSpeechRecognizer` — on-device voice transcription with zero API key)
 @MainActor
 public final class PermissionManager: ObservableObject {
     @Published public private(set) var status = PermissionStatusSnapshot(
         screenRecording: false,
         accessibility: false,
-        microphone: false
+        microphone: false,
+        speechRecognition: false
     )
 
     public init() {}
 
-    /// Verifies all 3 macOS permissions accurately (including a live SCShareableContent check).
+    /// Verifies all 4 macOS permissions accurately (including a live SCShareableContent check).
     @discardableResult
     public func refreshPermissions() async -> PermissionStatusSnapshot {
         let preflightScreen = CGPreflightScreenCaptureAccess()
@@ -54,11 +69,13 @@ public final class PermissionManager: ObservableObject {
 
         let axTrusted = AXIsProcessTrusted()
         let micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
 
         let snapshot = PermissionStatusSnapshot(
             screenRecording: verifiedScreen,
             accessibility: axTrusted,
-            microphone: micGranted
+            microphone: micGranted,
+            speechRecognition: speechGranted
         )
         self.status = snapshot
         return snapshot
@@ -87,6 +104,19 @@ public final class PermissionManager: ObservableObject {
         _ = await refreshPermissions()
     }
 
+    /// Requests native on-device Apple Speech Recognition permission via Speech.framework.
+    public func requestSpeechRecognitionPermission() async {
+        let authStatus = await withCheckedContinuation { (cont: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { result in
+                cont.resume(returning: result)
+            }
+        }
+        if authStatus != .authorized {
+            openSpeechRecognitionSettings()
+        }
+        _ = await refreshPermissions()
+    }
+
     public func openScreenRecordingSettings() {
         openSystemSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
     }
@@ -97,6 +127,10 @@ public final class PermissionManager: ObservableObject {
 
     public func openMicrophoneSettings() {
         openSystemSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    }
+
+    public func openSpeechRecognitionSettings() {
+        openSystemSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")
     }
 
     private func openSystemSettingsURL(_ rawURL: String) {

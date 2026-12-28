@@ -44,6 +44,7 @@ targets:
       - sdk: ScreenCaptureKit.framework
       - sdk: Accelerate.framework
       - sdk: AVFoundation.framework
+      - sdk: Speech.framework
       - sdk: CoreAudio.framework
       - sdk: ApplicationServices.framework
       - sdk: IOKit.framework

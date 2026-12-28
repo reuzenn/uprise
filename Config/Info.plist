@@ -29,7 +29,9 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Uprise, sesli komutlarınızı 16 kHz PCM akışıyla algılayabilmek için mikrofon erişimine ihtiyaç duyar.</string>
+    <string>Uprise, sesli komutlarınızı yerel olarak dinleyip Antigravity'ye iletebilmek için mikrofon erişimine ihtiyaç duyar.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Uprise, sesli komutlarınızı API anahtarı gerektirmeden doğrudan cihaz üzerinde metne çevirebilmek için Konuşma Tanıma iznine ihtiyaç duyar.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Uprise, ekranı canlı olarak analiz edip otonom görevleri doğrulayabilmek için Ekran Kaydı iznine ihtiyaç duyar.</string>
     <key>NSAppleEventsUsageDescription</key>

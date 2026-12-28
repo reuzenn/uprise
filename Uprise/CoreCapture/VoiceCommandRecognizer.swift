@@ -1,0 +1,441 @@
+import AVFoundation
+import Foundation
+import os
+import Speech
+
+/// Language options for on-device Apple Speech Recognition (zero API key required).
+public enum SpeechLocaleOption: String, Codable, Sendable, CaseIterable {
+    case turkish = "tr-TR"
+    case englishUS = "en-US"
+
+    public var displayName: String {
+        switch self {
+        case .turkish: return "Türkçe (tr-TR)"
+        case .englishUS: return "English (en-US)"
+        }
+    }
+}
+
+public enum VoiceRecognizerError: Error, LocalizedError, Sendable {
+    case recognizerUnavailable(String)
+    case speechPermissionDenied
+    case audioEngineFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .recognizerUnavailable(let locale):
+            return "Konuşma tanıyıcı kullanılamıyor (\(locale))."
+        case .speechPermissionDenied:
+            return "macOS Konuşma Tanıma izni verilmedi."
+        case .audioEngineFailed(let detail):
+            return "Mikrofon motoru başlatılamadı: \(detail)"
+        }
+    }
+}
+
+/// Native macOS on-device voice listener (`AVAudioEngine` + Apple `SFSpeechRecognizer`).
+/// - Requires ZERO API keys and produces ZERO audio output (no TTS).
+/// - Supports Push-To-Talk (default: Right Option), Toggle, and Auto-VAD.
+/// - Uses CoreAudio (`SystemAudioPlaybackDetector`) to suppress Auto-VAD while music/media plays.
+/// - Emits live partial transcripts to HUD and commits the final transcript automatically to Antigravity.
+public final class VoiceCommandRecognizer: @unchecked Sendable {
+    public struct Callbacks: Sendable {
+        public var onPartialTranscript: (@Sendable (String) -> Void)?
+        public var onFinalTranscript: (@Sendable (String) -> Void)?
+        public var onAudioLevel: (@Sendable (Float, Bool) -> Void)?
+        public var onVADSuppressionChanged: (@Sendable (Bool) -> Void)?
+        public var onError: (@Sendable (String) -> Void)?
+
+        public init(
+            onPartialTranscript: (@Sendable (String) -> Void)? = nil,
+            onFinalTranscript: (@Sendable (String) -> Void)? = nil,
+            onAudioLevel: (@Sendable (Float, Bool) -> Void)? = nil,
+            onVADSuppressionChanged: (@Sendable (Bool) -> Void)? = nil,
+            onError: (@Sendable (String) -> Void)? = nil
+        ) {
+            self.onPartialTranscript = onPartialTranscript
+            self.onFinalTranscript = onFinalTranscript
+            self.onAudioLevel = onAudioLevel
+            self.onVADSuppressionChanged = onVADSuppressionChanged
+            self.onError = onError
+        }
+    }
+
+    private struct SharedState: Sendable {
+        var mode: VoiceInputMode = .pushToTalk
+        var locale: SpeechLocaleOption = .turkish
+        var isRunning: Bool = false
+        var isCapturingSpeech: Bool = false
+        var isPushToTalkPressed: Bool = false
+        var isToggleListening: Bool = false
+        var isMediaPlaying: Bool = false
+        var lastMediaCheck: TimeInterval = 0
+        var lastVoiceActivityAt: TimeInterval = 0
+        var latestTranscript: String = ""
+        var vadThreshold: Float = 0.032
+        var callbacks = Callbacks()
+    }
+
+    private struct SendableBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: SharedState())
+    private let activeRequestLock = OSAllocatedUnfairLock<SendableBox<SFSpeechAudioBufferRecognitionRequest>?>(initialState: nil)
+    private let playbackDetector: SystemAudioPlaybackDetector
+    private let controlQueue = DispatchQueue(label: "com.uprise.speech.control", qos: .userInitiated)
+    private let emitQueue = DispatchQueue(label: "com.uprise.speech.emit", qos: .userInteractive)
+
+    private var audioEngine: AVAudioEngine?
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var silenceCheckTimer: DispatchSourceTimer?
+
+    public init(
+        mode: VoiceInputMode = .pushToTalk,
+        locale: SpeechLocaleOption = .turkish,
+        playbackDetector: SystemAudioPlaybackDetector = SystemAudioPlaybackDetector(),
+        callbacks: Callbacks = Callbacks()
+    ) {
+        self.playbackDetector = playbackDetector
+        lock.withLock { state in
+            state.mode = mode
+            state.locale = locale
+            state.callbacks = callbacks
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func updateCallbacks(_ callbacks: Callbacks) {
+        lock.withLock { $0.callbacks = callbacks }
+    }
+
+    public func setMode(_ mode: VoiceInputMode) {
+        lock.withLock { state in
+            state.mode = mode
+            if mode != .toggle {
+                state.isToggleListening = false
+            }
+        }
+        if mode != .autoVAD && !lock.withLock({ $0.isPushToTalkPressed || $0.isToggleListening }) {
+            controlQueue.async { [weak self] in
+                self?.finishCurrentUtterance(commitTranscript: true)
+            }
+        }
+    }
+
+    public func setLocale(_ locale: SpeechLocaleOption) {
+        let wasRunning = lock.withLock { state -> Bool in
+            state.locale = locale
+            return state.isRunning
+        }
+        if wasRunning {
+            controlQueue.async { [weak self] in
+                guard let self else { return }
+                self.finishCurrentUtterance(commitTranscript: false)
+                self.speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: locale.rawValue))
+            }
+        }
+    }
+
+    public var isRunning: Bool {
+        lock.withLock { $0.isRunning }
+    }
+
+    /// Triggered by KillSwitchTap when Right Option is held or released.
+    public func setPushToTalkActive(_ pressed: Bool) {
+        let wasPressed = lock.withLock { state -> Bool in
+            let prev = state.isPushToTalkPressed
+            state.isPushToTalkPressed = pressed
+            return prev
+        }
+        guard pressed != wasPressed else { return }
+
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            if pressed {
+                self.beginUtteranceRecognitionIfNeeded()
+            } else {
+                // Give SFSpeechRecognizer a brief 280 ms tail to flush final word before committing.
+                self.controlQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                    guard let self else { return }
+                    let stillPressed = self.lock.withLock { $0.isPushToTalkPressed }
+                    if !stillPressed {
+                        self.finishCurrentUtterance(commitTranscript: true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Toggles voice listening when in `.toggle` mode (or manually starts/commits one utterance).
+    @discardableResult
+    public func toggleListening() -> Bool {
+        let activeNow = lock.withLock { state -> Bool in
+            state.isToggleListening.toggle()
+            return state.isToggleListening
+        }
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            if activeNow {
+                self.beginUtteranceRecognitionIfNeeded()
+            } else {
+                self.finishCurrentUtterance(commitTranscript: true)
+            }
+        }
+        return activeNow
+    }
+
+    /// Starts the microphone engine and silence monitor so PTT, Toggle, and Auto-VAD are ready.
+    public func start() throws {
+        try controlQueue.sync {
+            if lock.withLock({ $0.isRunning }) { return }
+
+            let localeID = lock.withLock { $0.locale.rawValue }
+            guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)) else {
+                throw VoiceRecognizerError.recognizerUnavailable(localeID)
+            }
+            self.speechRecognizer = recognizer
+
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let format = inputNode.outputFormat(forBus: 0)
+
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                self?.handleAudioBuffer(buffer)
+            }
+
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                inputNode.removeTap(onBus: 0)
+                throw VoiceRecognizerError.audioEngineFailed(error.localizedDescription)
+            }
+
+            self.audioEngine = engine
+            lock.withLock { $0.isRunning = true }
+
+            let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+            timer.schedule(deadline: .now() + 0.35, repeating: 0.35)
+            timer.setEventHandler { [weak self] in
+                self?.checkVADSilenceTimeout()
+            }
+            timer.resume()
+            self.silenceCheckTimer = timer
+        }
+    }
+
+    public func stop() {
+        controlQueue.sync {
+            silenceCheckTimer?.cancel()
+            silenceCheckTimer = nil
+            finishCurrentUtterance(commitTranscript: false)
+            if let engine = audioEngine {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+                audioEngine = nil
+            }
+            lock.withLock { state in
+                state.isRunning = false
+                state.isCapturingSpeech = false
+                state.isPushToTalkPressed = false
+                state.isToggleListening = false
+                state.latestTranscript = ""
+            }
+        }
+    }
+
+    // MARK: - Private Audio & Recognition Pipeline
+
+    private func handleAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        let rms = computeNormalizedRMS(buffer: buffer)
+        let now = ProcessInfo.processInfo.systemUptime
+
+        let needsMediaCheck = lock.withLock { state -> Bool in
+            state.mode == .autoVAD && (now - state.lastMediaCheck) >= 0.45
+        }
+        let mediaPlayingNow: Bool? = needsMediaCheck
+            ? playbackDetector.isAnyOutputDevicePlayingAudio()
+            : nil
+
+        let decision = lock.withLock { state -> (
+            shouldFeedSpeech: Bool,
+            shouldStartVADUtterance: Bool,
+            suppressionChanged: Bool?,
+            callbacks: Callbacks
+        ) in
+            var suppressionEvent: Bool?
+            if let playing = mediaPlayingNow {
+                state.lastMediaCheck = now
+                if playing != state.isMediaPlaying {
+                    state.isMediaPlaying = playing
+                    suppressionEvent = playing
+                }
+            }
+
+            let activeByPTT = state.isPushToTalkPressed
+            let activeByToggle = (state.mode == .toggle && state.isToggleListening)
+            let vadAllowed = (state.mode == .autoVAD && !state.isMediaPlaying)
+
+            var startVAD = false
+            if vadAllowed && rms >= state.vadThreshold {
+                state.lastVoiceActivityAt = now
+                if !state.isCapturingSpeech {
+                    startVAD = true
+                }
+            } else if activeByPTT || activeByToggle {
+                state.lastVoiceActivityAt = now
+            }
+
+            let feed = activeByPTT || activeByToggle || (vadAllowed && (state.isCapturingSpeech || startVAD))
+            return (feed, startVAD, suppressionEvent, state.callbacks)
+        }
+
+        if let suppressed = decision.suppressionChanged, let cb = decision.callbacks.onVADSuppressionChanged {
+            emitQueue.async { cb(suppressed) }
+        }
+
+        if let onLevel = decision.callbacks.onAudioLevel {
+            let level = rms
+            let active = decision.shouldFeedSpeech
+            emitQueue.async { onLevel(level, active) }
+        }
+
+        if decision.shouldStartVADUtterance {
+            controlQueue.async { [weak self] in
+                self?.beginUtteranceRecognitionIfNeeded()
+            }
+        }
+
+        if decision.shouldFeedSpeech {
+            if let box = activeRequestLock.withLock({ $0 }) {
+                box.value.append(buffer)
+            }
+        }
+    }
+
+    private func beginUtteranceRecognitionIfNeeded() {
+        let alreadyCapturing = lock.withLock { $0.isCapturingSpeech }
+        if alreadyCapturing && recognitionRequest != nil { return }
+
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+            let errCB = lock.withLock { $0.callbacks.onError }
+            if let errCB {
+                emitQueue.async {
+                    errCB("Konuşma Tanıma izni gerekli (Ayarlar → İzin Sihirbazı).")
+                }
+            }
+            return
+        }
+
+        let localeID = lock.withLock { $0.locale.rawValue }
+        let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: localeID))
+        guard let recognizer, recognizer.isAvailable else { return }
+        self.speechRecognizer = recognizer
+
+        recognitionTask?.cancel()
+        recognitionTask = nil
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        self.recognitionRequest = request
+        let requestBox = SendableBox(value: request)
+        activeRequestLock.withLock { $0 = requestBox }
+
+        lock.withLock { state in
+            state.isCapturingSpeech = true
+            state.latestTranscript = ""
+            state.lastVoiceActivityAt = ProcessInfo.processInfo.systemUptime
+        }
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            if let result {
+                let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isFinal = result.isFinal
+                let partialCB = self.lock.withLock { state -> (@Sendable (String) -> Void)? in
+                    if !text.isEmpty {
+                        state.latestTranscript = text
+                    }
+                    return state.callbacks.onPartialTranscript
+                }
+                if !text.isEmpty, let partialCB {
+                    self.emitQueue.async { partialCB(text) }
+                }
+                if isFinal {
+                    self.controlQueue.async { [weak self] in
+                        self?.finishCurrentUtterance(commitTranscript: true)
+                    }
+                }
+            } else if error != nil {
+                // Benign cancellation or silence end — commit any captured transcript cleanly.
+                self.controlQueue.async { [weak self] in
+                    self?.finishCurrentUtterance(commitTranscript: false)
+                }
+            }
+        }
+    }
+
+    private func checkVADSilenceTimeout() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldCommit = lock.withLock { state -> Bool in
+            guard state.mode == .autoVAD,
+                  state.isCapturingSpeech,
+                  !state.isPushToTalkPressed else {
+                return false
+            }
+            // Commit utterance after 1.25 seconds of silence once at least one word was recognized.
+            let silenceDuration = now - state.lastVoiceActivityAt
+            if !state.latestTranscript.isEmpty && silenceDuration >= 1.25 {
+                return true
+            }
+            // Abort empty background trigger after 3 seconds.
+            if state.latestTranscript.isEmpty && silenceDuration >= 3.0 {
+                return true
+            }
+            return false
+        }
+        if shouldCommit {
+            finishCurrentUtterance(commitTranscript: true)
+        }
+    }
+
+    private func finishCurrentUtterance(commitTranscript: Bool) {
+        activeRequestLock.withLock { $0 = nil }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+
+        let (transcript, finalCB) = lock.withLock { state -> (String, (@Sendable (String) -> Void)?) in
+            let captured = state.latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.isCapturingSpeech = false
+            state.latestTranscript = ""
+            return (captured, state.callbacks.onFinalTranscript)
+        }
+
+        if commitTranscript && !transcript.isEmpty, let finalCB {
+            emitQueue.async { finalCB(transcript) }
+        }
+    }
+
+    private func computeNormalizedRMS(buffer: AVAudioPCMBuffer) -> Float {
+        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return 0 }
+        var sumSquares: Float = 0
+        for i in 0..<frameCount {
+            let s = channelData[i]
+            sumSquares += s * s
+        }
+        return min(1.0, sqrt(sumSquares / Float(frameCount)) * 3.5)
+    }
+}

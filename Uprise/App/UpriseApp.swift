@@ -77,15 +77,15 @@ private final class UpriseAppRuntime {
 
         let hosting = NSHostingView(
             rootView: UpriseSettingsView(coordinator: coordinator)
-                .frame(minWidth: 660, minHeight: 520)
+                .frame(minWidth: 680, minHeight: 540)
         )
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 540),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 560),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Uprise Ayarları ve İzin Sihirbazı"
+        window.title = "Uprise — Antigravity Bağlantısı ve İzin Sihirbazı"
         window.contentView = hosting
         window.center()
         window.isReleasedWhenClosed = false
@@ -136,6 +136,13 @@ private struct UpriseMenuBarView: View {
                 Label("Uprise", systemImage: "sparkles")
                     .font(.headline)
                 Spacer()
+                Text(backendBadgeTitle)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.mint.opacity(0.2), in: Capsule())
+                    .foregroundStyle(.mint)
+
                 Text(coordinator.executionProfile == .turbo ? "TURBO" : "NORMAL")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .padding(.horizontal, 7)
@@ -148,7 +155,7 @@ private struct UpriseMenuBarView: View {
             }
 
             HStack(spacing: 6) {
-                TextField("Komut yazın (örn. Safari'de müzik aç)...", text: $commandText)
+                TextField("Konuşun (Sağ Option) veya komut yazın...", text: $commandText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
                         runCommand()
@@ -163,15 +170,27 @@ private struct UpriseMenuBarView: View {
                 .disabled(commandText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            HStack(spacing: 8) {
-                Picker("Profil", selection: $coordinator.executionProfile) {
-                    ForEach(ExecutionProfile.allCases, id: \.self) { profile in
-                        Text(profile.rawValue).tag(profile)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+            if !coordinator.liveVoiceTranscript.isEmpty {
+                Text("🎙️ \(coordinator.liveVoiceTranscript)")
+                    .font(.caption)
+                    .foregroundStyle(.cyan)
+                    .lineLimit(2)
             }
+
+            Picker("Motor", selection: $coordinator.aiBackendMode) {
+                ForEach(AIBackendMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+
+            Picker("Profil", selection: $coordinator.executionProfile) {
+                ForEach(ExecutionProfile.allCases, id: \.self) { profile in
+                    Text(profile.rawValue).tag(profile)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
             HStack(spacing: 8) {
                 if coordinator.voiceInputMode == .toggle {
@@ -179,11 +198,12 @@ private struct UpriseMenuBarView: View {
                         coordinator.toggleMicrophone()
                     } label: {
                         Label(
-                            coordinator.isToggleMicListening ? "Mikrofonu Kapat" : "Mikrofonu Aç",
+                            coordinator.isToggleMicListening ? "Dinlemeyi Bitir & Gönder" : "Sesli Dinle",
                             systemImage: coordinator.isToggleMicListening ? "mic.fill" : "mic"
                         )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .tint(coordinator.isToggleMicListening ? .cyan : .accentColor)
                 } else {
                     Label(coordinator.voiceInputMode.rawValue, systemImage: "mic.fill")
                         .font(.caption)
@@ -219,16 +239,12 @@ private struct UpriseMenuBarView: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
                 permissionDot(granted: coordinator.permissionManager.status.screenRecording, title: "Ekran")
                 permissionDot(granted: coordinator.permissionManager.status.accessibility, title: "Erişilebilirlik")
                 permissionDot(granted: coordinator.permissionManager.status.microphone, title: "Mikrofon")
+                permissionDot(granted: coordinator.permissionManager.status.speechRecognition, title: "Konuşma")
                 Spacer()
-                if coordinator.isDynaMacConnected {
-                    Text("DynaMac Aktif")
-                        .font(.caption2)
-                        .foregroundStyle(.mint)
-                }
             }
 
             Text("Durum: \(coordinator.lastStatusSummary)")
@@ -252,7 +268,15 @@ private struct UpriseMenuBarView: View {
             }
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 370)
+    }
+
+    private var backendBadgeTitle: String {
+        switch coordinator.aiBackendMode {
+        case .antigravityPro: return "PRO"
+        case .antigravityAppRelay: return "APP/IDE"
+        case .geminiLiveAPI: return "LIVE API"
+        }
     }
 
     private func runCommand() {
@@ -262,7 +286,7 @@ private struct UpriseMenuBarView: View {
     }
 
     private func permissionDot(granted: Bool, title: String) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             Circle()
                 .fill(granted ? Color.green : Color.red)
                 .frame(width: 7, height: 7)
@@ -279,44 +303,157 @@ private struct UpriseSettingsView: View {
     @ObservedObject var coordinator: SessionCoordinator
     @State private var apiKeyInput: String = ""
     @State private var apiKeyStatus: String = ""
+    @State private var antigravityActionMessage: String = ""
     @State private var mcpActionMessage: String = ""
     @State private var snippetCopied: Bool = false
 
     var body: some View {
         TabView {
+            antigravityTab
+                .tabItem { Label("Antigravity Pro", systemImage: "bolt.shield") }
+
             permissionsTab
                 .tabItem { Label("İzin Sihirbazı", systemImage: "checkmark.shield") }
 
             generalTab
-                .tabItem { Label("Genel & Güvenlik", systemImage: "slider.horizontal.3") }
-
-            geminiTab
-                .tabItem { Label("Gemini Live", systemImage: "network") }
+                .tabItem { Label("Ses & Güvenlik", systemImage: "slider.horizontal.3") }
 
             mcpTab
                 .tabItem { Label("MCP & DynaMac", systemImage: "puzzlepiece.extension") }
+
+            optionalGeminiAPITab
+                .tabItem { Label("Gemini Live (Opsiyonel)", systemImage: "network") }
         }
         .padding(18)
         .onAppear {
             if let existing = coordinator.secretStore.readGeminiAPIKey(), !existing.isEmpty {
-                apiKeyStatus = "Anahtar hazır (Keychain veya GEMINI_API_KEY ortam değişkeni)."
+                apiKeyStatus = "Opsiyonel anahtar kayıtlı."
             } else {
-                apiKeyStatus = "Henüz GEMINI_API_KEY tanımlanmadı."
+                apiKeyStatus = "Boş — Antigravity Pro modunda API anahtarı gerekmez."
             }
         }
     }
 
+    private var antigravityTab: some View {
+        Form {
+            Section("Bağlantı Modu (API Anahtarı Gerekmez)") {
+                Picker("Çalışma Motoru", selection: $coordinator.aiBackendMode) {
+                    ForEach(AIBackendMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+
+                if coordinator.aiBackendMode == .antigravityPro {
+                    Text("Cihazınızdaki oturum açılmış Antigravity Pro hesabınızı (`~/.gemini/bin/agy`) doğrudan kullanır. Sesiniz Apple cihaz-içi konuşma tanıma ile metne çevrilir, API key veya Gemini Live gerekmez.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Picker("Antigravity Modeli", selection: $coordinator.antigravityModelName) {
+                        ForEach(AntigravityBridgeClient.presetModels, id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+
+                    Button("Yeni Antigravity Sohbeti Başlat") {
+                        coordinator.resetAntigravityConversation()
+                    }
+                } else if coordinator.aiBackendMode == .antigravityAppRelay {
+                    Picker("Hedef Uygulama", selection: $coordinator.desktopRelayTarget) {
+                        ForEach(AntigravityDesktopTarget.allCases, id: \.self) { target in
+                            Text(target.rawValue).tag(target)
+                        }
+                    }
+                    Text("Sadece sesinizi dinler, cihaz içi metne çevirir ve seçili Antigravity veya Antigravity IDE penceresine doğrudan yapıştırıp gönderir.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Yerel Antigravity Durumu") {
+                statusRow(
+                    title: "Antigravity CLI (Pro Oturum)",
+                    ok: coordinator.localAntigravityStatus.cliPath != nil,
+                    detail: coordinator.localAntigravityStatus.cliPath ?? "Bulunamadı (~/.gemini/bin/agy)"
+                )
+                statusRow(
+                    title: "Antigravity.app",
+                    ok: coordinator.localAntigravityStatus.hasAntigravityApp,
+                    detail: coordinator.localAntigravityStatus.hasAntigravityApp ? "Kurulu (/Applications/Antigravity.app)" : "Kurulu değil"
+                )
+                statusRow(
+                    title: "Antigravity IDE.app",
+                    ok: coordinator.localAntigravityStatus.hasAntigravityIDE,
+                    detail: coordinator.localAntigravityStatus.hasAntigravityIDE ? "Kurulu (/Applications/Antigravity IDE.app)" : "Kurulu değil"
+                )
+                statusRow(
+                    title: "Uprise MCP Köprüsü",
+                    ok: coordinator.localAntigravityStatus.isUpriseMCPRegistered,
+                    detail: coordinator.localAntigravityStatus.isUpriseMCPRegistered
+                        ? "Antigravity'ye bağlı (ekran, tıklama, zoom_region aktif)"
+                        : "Henüz bağlı değil — tek tıkla bağlayın"
+                )
+
+                HStack {
+                    Button(coordinator.localAntigravityStatus.isUpriseMCPRegistered ? "MCP Bağlantısını Yenile" : "Uprise'ı Antigravity MCP Olarak Bağla") {
+                        Task {
+                            antigravityActionMessage = await coordinator.registerUpriseMCPInAntigravity()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button("Durumu Yenile") {
+                        Task { await coordinator.refreshPermissionsAndServices() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if !antigravityActionMessage.isEmpty {
+                    Text(antigravityActionMessage)
+                        .font(.caption)
+                        .foregroundStyle(.mint)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func statusRow(title: String, ok: Bool, detail: String) -> some View {
+        HStack {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .foregroundStyle(ok ? .green : .orange)
+            Text(title).font(.subheadline.bold())
+            Spacer()
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     private var permissionsTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("macOS TCC İzin Sihirbazı")
                 .font(.title3.bold())
-            Text("Uprise'ın ekranı canlı görebilmesi, insan gibi imleç/klavye kontrolü yapabilmesi ve mikrofonunuzu dinleyebilmesi için aşağıdaki 3 iznin açık olması gerekir. Sabit yerel imza (Uprise Local Dev) sayesinde yeni derlemelerde izinler sıfırlanmaz.")
+            Text("Cihaz-içi ses dinleme ve Antigravity'ye bağlı ekran kontrolü için aşağıdaki izinleri açın. API anahtarı gerekmez.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
             permissionRow(
+                title: "Mikrofon (Ses Girişi)",
+                detail: "Sesli komutlarınızı yerel olarak dinlemek için gereklidir (TTS/sesli konuşma yoktur).",
+                granted: coordinator.permissionManager.status.microphone
+            ) {
+                Task { await coordinator.permissionManager.requestMicrophonePermission() }
+            }
+
+            permissionRow(
+                title: "Konuşma Tanıma (Apple Cihaz-İçi STT)",
+                detail: "Sesinizi API anahtarı olmadan doğrudan macOS üzerinde metne çevirir.",
+                granted: coordinator.permissionManager.status.speechRecognition
+            ) {
+                Task { await coordinator.permissionManager.requestSpeechRecognitionPermission() }
+            }
+
+            permissionRow(
                 title: "Ekran Kaydı (ScreenCaptureKit)",
-                detail: "Canlı ekran akışı, 1:1 Retina zoom_region ve kendini/DynaMac'i gizleme için gereklidir.",
+                detail: "Antigravity'ye canlı ekran karesi ve 1:1 Retina zoom_region sağlamak için gereklidir.",
                 granted: coordinator.permissionManager.status.screenRecording
             ) {
                 coordinator.permissionManager.requestScreenRecordingPermission()
@@ -324,18 +461,10 @@ private struct UpriseSettingsView: View {
 
             permissionRow(
                 title: "Erişilebilirlik (AXUIElement & CGEventTap)",
-                detail: "İmleç/klavye sentezi, UI ağacı taraması ve 1 ms Çift Esc Kill Switch için gereklidir.",
+                detail: "Sağ Option Bas-Konuş, Çift Esc Kill Switch ve uygulama kontrolü için gereklidir.",
                 granted: coordinator.permissionManager.status.accessibility
             ) {
                 coordinator.permissionManager.requestAccessibilityPermission()
-            }
-
-            permissionRow(
-                title: "Mikrofon (16 kHz Mono PCM)",
-                detail: "Tek yönlü sesli komut girişi içindir (Uprise sesli konuşma/TTS üretmez).",
-                granted: coordinator.permissionManager.status.microphone
-            ) {
-                Task { await coordinator.permissionManager.requestMicrophonePermission() }
             }
 
             Spacer()
@@ -368,13 +497,29 @@ private struct UpriseSettingsView: View {
             }
             .buttonStyle(.bordered)
         }
-        .padding(10)
+        .padding(9)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var generalTab: some View {
         Form {
-            Section("Çalışma Profili") {
+            Section("Ses Dinleme (Sesli Yanıt / TTS Kapalı)") {
+                Picker("Mikrofon Modu", selection: $coordinator.voiceInputMode) {
+                    ForEach(VoiceInputMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                Picker("Konuşma Dili", selection: $coordinator.speechLocale) {
+                    ForEach(SpeechLocaleOption.allCases, id: \.self) { locale in
+                        Text(locale.displayName).tag(locale)
+                    }
+                }
+                Text("Otomatik VAD modunda macOS'ta müzik/medya çalındığı CoreAudio üzerinden algılanırsa VAD otomatik bastırılır ve yalnızca Sağ Option Bas-Konuş kabul edilir.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Çalışma Profili ve Güvenlik") {
                 Picker("Güvenlik Modu", selection: $coordinator.executionProfile) {
                     ForEach(ExecutionProfile.allCases, id: \.self) { profile in
                         Text(profile.rawValue).tag(profile)
@@ -385,58 +530,12 @@ private struct UpriseSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Ses Girişi (Sesli Yanıt / TTS Kapalı)") {
-                Picker("Mikrofon Modu", selection: $coordinator.voiceInputMode) {
-                    ForEach(VoiceInputMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                Text("Otomatik VAD modunda macOS'ta müzik/medya çalındığı CoreAudio üzerinden algılanırsa VAD otomatik bastırılır ve yalnızca Sağ Option Bas-Konuş kabul edilir.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             Section("İmleç ve Proje Dizini") {
                 HStack {
                     Text("Bézier İmleç Hızı (\(String(format: "%.2fx", coordinator.cursorSpeed)))")
                     Slider(value: $coordinator.cursorSpeed, in: 0.5...2.5, step: 0.1)
                 }
-                TextField("Varsayılan Proje Dizini (boş ise ~/.uprise/plans/)", text: $coordinator.workspacePath)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var geminiTab: some View {
-        Form {
-            Section("API Anahtarı (macOS Keychain)") {
-                SecureField("GEMINI_API_KEY girin...", text: $apiKeyInput)
-                HStack {
-                    Button("Keychain'e Kaydet") {
-                        if coordinator.secretStore.saveGeminiAPIKey(apiKeyInput) {
-                            apiKeyStatus = "Keychain'e güvenle kaydedildi."
-                            apiKeyInput = ""
-                        } else {
-                            apiKeyStatus = "Keychain kaydı başarısız oldu."
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
-
-                    Text(apiKeyStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Gemini Live Model ve Uç Nokta (Yalnızca TEXT Modu)") {
-                Picker("Hazır Modeller", selection: $coordinator.modelName) {
-                    ForEach(BackendConfiguration.presetModels, id: \.self) { model in
-                        Text(model).tag(model)
-                    }
-                }
-                TextField("Özel Model Adı", text: $coordinator.modelName)
-                TextField("Özel WebSocket Uç Noktası (opsiyonel)", text: $coordinator.customWebSocketEndpoint)
+                TextField("Varsayılan Çalışma Dizini (opsiyonel)", text: $coordinator.workspacePath)
             }
         }
         .formStyle(.grouped)
@@ -445,7 +544,7 @@ private struct UpriseSettingsView: View {
     private var mcpTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Güvenilir MCP Kataloğu (Hot-Reload)")
+                Text("Güvenilir Harici MCP Kataloğu (Hot-Reload)")
                     .font(.headline)
 
                 ForEach(coordinator.trustedCatalog) { entry in
@@ -474,7 +573,7 @@ private struct UpriseSettingsView: View {
 
                 Divider()
 
-                Text("Antigravity IDE / CLI MCP Yapılandırması (~/.gemini/config/mcp_config.json)")
+                Text("Manuel Antigravity MCP Parçası (~/.gemini/config/mcp_config.json)")
                     .font(.headline)
 
                 Text(coordinator.antigravityConfigSnippet())
@@ -500,5 +599,44 @@ private struct UpriseSettingsView: View {
                 }
             }
         }
+    }
+
+    private var optionalGeminiAPITab: some View {
+        Form {
+            Section("İsteğe Bağlı: Doğrudan Gemini Live WebSocket API") {
+                Text("Antigravity Pro hesabınızla kullanırken bu sekme GEREKLİ DEĞİLDİR — boş bırakabilirsiniz. Yalnızca doğrudan Gemini Live WebSocket API kullanmak isterseniz anahtar ekleyin.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                SecureField("GEMINI_API_KEY (opsiyonel)...", text: $apiKeyInput)
+                HStack {
+                    Button("Keychain'e Kaydet") {
+                        if coordinator.secretStore.saveGeminiAPIKey(apiKeyInput) {
+                            apiKeyStatus = "Keychain'e kaydedildi."
+                            apiKeyInput = ""
+                        } else {
+                            apiKeyStatus = "Keychain kaydı başarısız oldu."
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    Text(apiKeyStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Gemini Live Model ve Uç Nokta (Yalnızca TEXT Modu)") {
+                Picker("Hazır Modeller", selection: $coordinator.modelName) {
+                    ForEach(BackendConfiguration.presetModels, id: \.self) { model in
+                        Text(model).tag(model)
+                    }
+                }
+                TextField("Özel Model Adı", text: $coordinator.modelName)
+                TextField("Özel WebSocket Uç Noktası (opsiyonel)", text: $coordinator.customWebSocketEndpoint)
+            }
+        }
+        .formStyle(.grouped)
     }
 }

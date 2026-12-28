@@ -30,9 +30,12 @@ open dist/Uprise.app
 
 > **TCC İzin Kararlılığı İçin:** Keychain Access → Certificate Assistant → Create a Certificate ile `Uprise Local Dev` (Self Signed Root / Code Signing) sertifikası oluşturduğunuzda `build_app.sh` otomatik olarak bu sabit imzayı kullanır ve her derlemede Ekran Kaydı / Erişilebilirlik izinlerinin sıfırlanmasını engeller.
 
-### API Anahtarı
+### API Anahtarı GEREKTİRMEYEN Varsayılan Mod (Antigravity Pro & App/IDE)
 
-`GEMINI_API_KEY` ortam değişkenini tanımlayın veya Uprise menü çubuğundan **Ayarlar → Gemini Live** sekmesinden macOS Keychain'e kaydedin.
+Uprise varsayılan olarak cihazınızdaki oturum açılmış **Antigravity Pro (`~/.gemini/bin/agy`)** hesabına veya **Antigravity / Antigravity IDE** uygulamasına doğrudan bağlanır:
+- **Cihaz-içi Ses Tanıma:** Apple `SFSpeechRecognizer` (`tr-TR` / `en-US`) ile sesiniz API key olmadan macOS üzerinde metne çevrilir (Sağ `Option` Bas-Konuş, Aç/Kapa veya medya korumalı Otomatik VAD).
+- **Tek Tık MCP Bağlantısı:** Ayarlar → **Antigravity Pro** sekmesindeki *"Uprise'ı Antigravity MCP Olarak Bağla"* düğmesiyle Uprise'ın ekran, 1:1 Retina `zoom_region`, Bézier tıklama ve overlay araçları doğrudan Antigravity'ye bağlanır.
+- **Opsiyonel Gemini Live API:** İsteğe bağlı olarak **Ayarlar → Gemini Live (Opsiyonel)** sekmesinden `GEMINI_API_KEY` girerek doğrudan WebSocket Live moduna da geçebilirsiniz.
 
 ### Antigravity IDE / CLI MCP Bağlantısı (`~/.gemini/config/mcp_config.json`)
 
