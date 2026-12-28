@@ -95,7 +95,23 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    @Published public var keepHUDAlwaysVisible: Bool {
+        didSet {
+            UserDefaults.standard.set(keepHUDAlwaysVisible, forKey: Keys.keepHUDVisible)
+            pushHUDTelemetry()
+        }
+    }
+
+    @Published public var autoWatchScreen: Bool {
+        didSet {
+            UserDefaults.standard.set(autoWatchScreen, forKey: Keys.autoWatchScreen)
+        }
+    }
+
     @Published public private(set) var isTaskRunning: Bool = false
+    @Published public private(set) var isScreenWatching: Bool = false
+    @Published public private(set) var watchedFrameCount: Int = 0
+    @Published public private(set) var lastScreenSummary: String = "İzleme başlatılmadı"
     @Published public private(set) var isMicRunning: Bool = false
     @Published public private(set) var isToggleMicListening: Bool = false
     @Published public private(set) var isVADSuppressedByMedia: Bool = false
@@ -137,6 +153,8 @@ public final class SessionCoordinator: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var floatingPanel: FloatingStatusPanel?
     private var annotationWindow: AnnotationCanvasWindow?
+    private var onOpenSettingsRequest: (@MainActor () -> Void)?
+    private let screenWriteQueue = DispatchQueue(label: "com.uprise.screen.persist", qos: .utility)
     private var didBootstrap = false
 
     private enum Keys {
@@ -150,6 +168,8 @@ public final class SessionCoordinator: ObservableObject {
         static let modelName = "uprise.modelName"
         static let customEndpoint = "uprise.customEndpoint"
         static let workspacePath = "uprise.workspacePath"
+        static let keepHUDVisible = "uprise.keepHUDAlwaysVisible"
+        static let autoWatchScreen = "uprise.autoWatchScreen"
     }
 
     public init() {
@@ -168,6 +188,8 @@ public final class SessionCoordinator: ObservableObject {
         let savedModel = UserDefaults.standard.string(forKey: Keys.modelName) ?? "gemini-live-1"
         let savedEndpoint = UserDefaults.standard.string(forKey: Keys.customEndpoint) ?? ""
         let savedWorkspace = UserDefaults.standard.string(forKey: Keys.workspacePath) ?? ""
+        let savedKeepHUD = UserDefaults.standard.object(forKey: Keys.keepHUDVisible) as? Bool ?? true
+        let savedAutoWatch = UserDefaults.standard.object(forKey: Keys.autoWatchScreen) as? Bool ?? true
 
         self.aiBackendMode = savedBackend
         self.desktopRelayTarget = savedRelay
@@ -179,6 +201,8 @@ public final class SessionCoordinator: ObservableObject {
         self.modelName = savedModel
         self.customWebSocketEndpoint = savedEndpoint
         self.workspacePath = savedWorkspace
+        self.keepHUDAlwaysVisible = savedKeepHUD
+        self.autoWatchScreen = savedAutoWatch
 
         self.regionZoomer = RegionZoomer(screenStreamer: screenStreamer, mapper: mapper)
         self.micStreamer = MicStreamer(mode: savedVoice)
@@ -213,7 +237,11 @@ public final class SessionCoordinator: ObservableObject {
         self.trustedCatalog = dynamicMCPHost.catalog
     }
 
-    /// Initializes HUD windows, SCContentFilter exclusions, KillSwitchTap, Voice Recognizer, Antigravity detection, and MCP hosts.
+    public func setOpenSettingsHandler(_ handler: @escaping @MainActor () -> Void) {
+        self.onOpenSettingsRequest = handler
+    }
+
+    /// Initializes HUD windows, SCContentFilter exclusions, KillSwitchTap, Voice Recognizer, live ScreenStreamer, Antigravity detection, and MCP hosts.
     public func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
@@ -233,12 +261,31 @@ public final class SessionCoordinator: ObservableObject {
             },
             onDismiss: { [weak self] in
                 self?.hudBridge.publish(.idle)
+            },
+            onToggleVoice: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.toggleVoiceFromHUD()
+                }
+            },
+            onToggleScreenWatch: { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.toggleScreenWatching()
+                }
+            },
+            onOpenSettings: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.onOpenSettingsRequest?()
+                }
             }
         )
         let panel = FloatingStatusPanel(actions: actions)
         let canvas = AnnotationCanvasWindow()
         self.floatingPanel = panel
         self.annotationWindow = canvas
+        pushHUDTelemetry()
+
+        // Show HUD immediately so the user sees Uprise on screen within milliseconds of launch.
+        panel.apply(state: .shortStatus("Uprise başlatılıyor..."), shouldShowLocally: true)
 
         // Guarantee self-blindness: exclude both HUD windows from ScreenCaptureKit immediately.
         screenStreamer.setExcludedWindowIDs([panel.cgWindowID, canvas.cgWindowID])
@@ -348,10 +395,36 @@ public final class SessionCoordinator: ObservableObject {
             )
         )
 
-        // 5. Wire ScreenStreamer -> GeminiLiveClient change-gated frames
-        screenStreamer.setFrameHandler { [geminiClient] frame in
+        // 5. Wire ScreenStreamer -> Live context persistence (~/.uprise/live_context/latest_screen.jpg), HUD status, & GeminiLiveClient
+        screenStreamer.setFrameHandler { [weak self, geminiClient, screenWriteQueue] frame in
+            let jpeg = frame.jpegData
+            screenWriteQueue.async {
+                let ctxDir = URL(fileURLWithPath: NSHomeDirectory())
+                    .appendingPathComponent(".uprise/live_context", isDirectory: true)
+                try? FileManager.default.createDirectory(at: ctxDir, withIntermediateDirectories: true)
+                let fileURL = ctxDir.appendingPathComponent("latest_screen.jpg")
+                try? jpeg.write(to: fileURL, options: .atomic)
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScreenWatching = true
+                self.watchedFrameCount += 1
+                let pct = String(format: "%.1f", frame.diffFraction * 100.0)
+                self.lastScreenSummary = "\(frame.width)×\(frame.height) • #\(self.watchedFrameCount) (fark %\(pct))"
+                self.pushHUDTelemetry()
+            }
+
             Task {
                 await geminiClient.sendRealtimeScreenFrame(frame)
+            }
+        }
+        screenStreamer.setErrorHandler { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScreenWatching = false
+                self.lastScreenSummary = "Akış durdu: \(error.localizedDescription)"
+                self.pushHUDTelemetry()
             }
         }
 
@@ -368,22 +441,107 @@ public final class SessionCoordinator: ObservableObject {
         // 8. Detect local Antigravity Pro CLI / App / IDE installation (zero API key!)
         self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
 
-        // 9. Refresh TCC permissions & start hardware listeners if granted
+        // 9. Refresh TCC permissions & start hardware listeners + live screen watching immediately if granted
         let perms = await permissionManager.refreshPermissions()
         if perms.accessibility {
             _ = killSwitch.start()
         }
         reconfigureVoicePipeline()
 
+        if perms.screenRecording && autoWatchScreen {
+            await startScreenWatching()
+        } else if !perms.screenRecording {
+            self.lastScreenSummary = "Ekran Kaydı izni bekleniyor"
+            pushHUDTelemetry()
+        }
+
         if !perms.allGranted {
             hudBridge.publish(.shortStatus("Uprise hazır — eksik izinler için sihirbaz açılıyor"))
         } else if aiBackendMode == .antigravityPro && localAntigravityStatus.cliPath != nil {
-            hudBridge.publish(.shortStatus("Uprise hazır — Antigravity Pro bağlı (Sağ Option ile konuşun)"))
+            hudBridge.publish(.shortStatus("Uprise ekranı izliyor — Antigravity Pro bağlı"))
         } else if aiBackendMode == .antigravityAppRelay {
             hudBridge.publish(.shortStatus("Uprise hazır — \(desktopRelayTarget.rawValue) sesli aktarım aktif"))
         } else {
             hudBridge.publish(.shortStatus("Uprise hazır"))
         }
+    }
+
+    /// Starts continuous 1 FPS change-gated ScreenCaptureKit live screen watching (excluding Uprise & DynaMac windows).
+    public func startScreenWatching() async {
+        if screenStreamer.isStreaming {
+            isScreenWatching = true
+            pushHUDTelemetry()
+            return
+        }
+        do {
+            try await screenStreamer.startStreaming()
+            isScreenWatching = true
+            lastScreenSummary = "Canlı izleme aktif (1 FPS, vImage %0.5 filtre)"
+            pushHUDTelemetry()
+            // Capture an initial forced frame immediately so live_context/latest_screen.jpg is populated right away.
+            _ = try? await screenStreamer.captureForcedFrame()
+        } catch {
+            isScreenWatching = false
+            lastScreenSummary = "Ekran izlenemedi: \(error.localizedDescription)"
+            pushHUDTelemetry()
+            hudBridge.publish(.shortStatus("Ekran izleme izni gerekli — İzin Sihirbazını kontrol edin"))
+        }
+    }
+
+    public func stopScreenWatching() async {
+        await screenStreamer.stopStreaming()
+        isScreenWatching = false
+        lastScreenSummary = "Ekran izleme durduruldu"
+        pushHUDTelemetry()
+    }
+
+    public func toggleScreenWatching() async {
+        if isScreenWatching {
+            await stopScreenWatching()
+        } else {
+            await startScreenWatching()
+        }
+    }
+
+    /// Draws a crisp visual test on both FloatingStatusPanel and AnnotationCanvasWindow so the user can immediately verify HUD + overlay rendering.
+    public func runVisualHUDAndOverlayTest() {
+        hudBridge.publish(.shortStatus("HUD ve tam ekran çizim katmanı doğrulandı ✨"))
+        let cmd = OverlayDrawingCommand(
+            primitives: [
+                .box(
+                    rect: NormalizedRect(x: 340, y: 360, width: 320, height: 180),
+                    colorHex: "#38BDF8",
+                    label: "Uprise Canlı Katman Aktif"
+                ),
+                .circle(
+                    center: NormalizedPoint(x: 500, y: 450),
+                    radiusNormalized: 32,
+                    colorHex: "#34D399",
+                    label: isScreenWatching ? "Ekran İzleniyor" : "İzin Bekleniyor"
+                )
+            ],
+            clearExisting: true,
+            durationSeconds: 4.5
+        )
+        hudBridge.publishOverlay(cmd)
+    }
+
+    private func toggleVoiceFromHUD() {
+        if voiceInputMode != .toggle {
+            voiceInputMode = .toggle
+        }
+        toggleMicrophone()
+    }
+
+    private func pushHUDTelemetry() {
+        floatingPanel?.updateTelemetry(
+            FloatingHUDTelemetry(
+                isScreenWatching: isScreenWatching,
+                watchedFrameCount: watchedFrameCount,
+                backendLabel: aiBackendMode.rawValue,
+                alwaysShowIdlePill: keepHUDAlwaysVisible
+            )
+        )
     }
 
     /// API key is NEVER required unless the user explicitly selected optional Gemini Live API mode!
@@ -404,6 +562,10 @@ public final class SessionCoordinator: ObservableObject {
             _ = killSwitch.start()
         }
         reconfigureVoicePipeline()
+        if perms.screenRecording && autoWatchScreen && !screenStreamer.isStreaming {
+            await startScreenWatching()
+        }
+        pushHUDTelemetry()
     }
 
     /// Registers Uprise (`--mcp-stdio`) directly into the user's local Antigravity (`agy mcp add uprise ...`).

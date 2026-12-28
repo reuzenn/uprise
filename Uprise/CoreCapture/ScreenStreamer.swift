@@ -454,10 +454,21 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         let (display, filter) = try await buildContentFilter(targetDisplayID: cfg.displayID)
+        let desc = CoordinateMapper.descriptor(for: display.displayID)
+
+        // Compute safe even capture dimensions (capped at 2560px long edge for reliable SCStream allocation on 4K/5K/6K displays).
+        let rawW = max(Int(display.width), desc.pixelWidth)
+        let rawH = max(Int(display.height), desc.pixelHeight)
+        let maxStreamLongEdge = 2560
+        let scale = max(rawW, rawH) > maxStreamLongEdge
+            ? Double(maxStreamLongEdge) / Double(max(rawW, rawH))
+            : 1.0
+        let safeW = max(2, (Int((Double(rawW) * scale).rounded()) / 2) * 2)
+        let safeH = max(2, (Int((Double(rawH) * scale).rounded()) / 2) * 2)
 
         let streamConfig = SCStreamConfiguration()
-        streamConfig.width = Int(display.width) * 2
-        streamConfig.height = Int(display.height) * 2
+        streamConfig.width = safeW
+        streamConfig.height = safeH
         // Exact fractional frame interval (e.g., 1.0 FPS = 1/1s, 0.5 FPS = 2/1s).
         streamConfig.minimumFrameInterval = CMTime(seconds: 1.0 / cfg.maxFPS, preferredTimescale: 600)
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA

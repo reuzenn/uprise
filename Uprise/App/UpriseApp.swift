@@ -60,6 +60,9 @@ private final class UpriseAppRuntime {
     private var settingsWindow: NSWindow?
 
     func launchBootstrapAndWizard() {
+        coordinator.setOpenSettingsHandler { [weak self] in
+            self?.showSettingsWindow()
+        }
         Task { @MainActor in
             await coordinator.bootstrap()
             if coordinator.needsInitialSetup {
@@ -236,6 +239,31 @@ private struct UpriseMenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await coordinator.toggleScreenWatching() }
+                } label: {
+                    Label(
+                        coordinator.isScreenWatching ? "Ekran İzleniyor" : "Ekranı İzle",
+                        systemImage: coordinator.isScreenWatching ? "eye.fill" : "eye.slash"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.isScreenWatching ? .green : .gray)
+
+                Button {
+                    coordinator.runVisualHUDAndOverlayTest()
+                } label: {
+                    Label("HUD Test", systemImage: "rectangle.inset.filled.and.person.filled")
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Text("Ekran: \(coordinator.lastScreenSummary)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
             Divider()
 
@@ -526,6 +554,26 @@ private struct UpriseSettingsView: View {
                     }
                 }
                 Text("Kırılmaz Swift Silme Kilidi (Kabuk, Finder GUI, MCP) Turbo Modda dahi ASLA devre dışı bırakılamaz. Varsayılan silme macOS Çöp Kutusu / ~/.uprise/quarantine kullanır.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("HUD ve Canlı Ekran İzleme") {
+                Toggle("Üst HUD Hapını Ekranda Her Zaman Göster", isOn: $coordinator.keepHUDAlwaysVisible)
+                Toggle("Açılışta Ekranı Otomatik İzle (1 FPS, vImage %0.5)", isOn: $coordinator.autoWatchScreen)
+                HStack {
+                    Button(coordinator.isScreenWatching ? "Ekran İzlemeyi Durdur" : "Ekran İzlemeyi Başlat") {
+                        Task { await coordinator.toggleScreenWatching() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(coordinator.isScreenWatching ? .green : .accentColor)
+
+                    Button("HUD & Çizim Katmanını Test Et") {
+                        coordinator.runVisualHUDAndOverlayTest()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Text("Canlı Akış: \(coordinator.lastScreenSummary)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

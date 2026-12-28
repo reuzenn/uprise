@@ -6,29 +6,59 @@ import SwiftUI
 import CoreControl
 #endif
 
-/// Callbacks triggered when the user clicks buttons inside the expanded interactive FloatingStatusPanel card.
+/// Callbacks triggered when the user clicks buttons inside the FloatingStatusPanel.
 public struct FloatingHUDActions: Sendable {
     public var onApprove: (@Sendable (_ requestID: String, _ permanentDelete: Bool) -> Void)?
     public var onDeny: (@Sendable (_ requestID: String) -> Void)?
     public var onResumePaused: (@Sendable () -> Void)?
     public var onDismiss: (@Sendable () -> Void)?
+    public var onToggleVoice: (@Sendable () -> Void)?
+    public var onToggleScreenWatch: (@Sendable () -> Void)?
+    public var onOpenSettings: (@Sendable () -> Void)?
 
     public init(
         onApprove: (@Sendable (_ requestID: String, _ permanentDelete: Bool) -> Void)? = nil,
         onDeny: (@Sendable (_ requestID: String) -> Void)? = nil,
         onResumePaused: (@Sendable () -> Void)? = nil,
-        onDismiss: (@Sendable () -> Void)? = nil
+        onDismiss: (@Sendable () -> Void)? = nil,
+        onToggleVoice: (@Sendable () -> Void)? = nil,
+        onToggleScreenWatch: (@Sendable () -> Void)? = nil,
+        onOpenSettings: (@Sendable () -> Void)? = nil
     ) {
         self.onApprove = onApprove
         self.onDeny = onDeny
         self.onResumePaused = onResumePaused
         self.onDismiss = onDismiss
+        self.onToggleVoice = onToggleVoice
+        self.onToggleScreenWatch = onToggleScreenWatch
+        self.onOpenSettings = onOpenSettings
+    }
+}
+
+/// Live ambient telemetry displayed in the always-visible idle HUD pill.
+public struct FloatingHUDTelemetry: Sendable, Equatable {
+    public var isScreenWatching: Bool
+    public var watchedFrameCount: Int
+    public var backendLabel: String
+    public var alwaysShowIdlePill: Bool
+
+    public init(
+        isScreenWatching: Bool = false,
+        watchedFrameCount: Int = 0,
+        backendLabel: String = "Antigravity Pro",
+        alwaysShowIdlePill: Bool = true
+    ) {
+        self.isScreenWatching = isScreenWatching
+        self.watchedFrameCount = watchedFrameCount
+        self.backendLabel = backendLabel
+        self.alwaysShowIdlePill = alwaysShowIdlePill
     }
 }
 
 @MainActor
 private final class FloatingHUDViewModel: ObservableObject {
     @Published var state: UpriseHUDState = .idle
+    @Published var telemetry = FloatingHUDTelemetry()
     @Published var allowPermanentDelete: Bool = false
     var actions = FloatingHUDActions()
 }
@@ -66,26 +96,35 @@ private struct FloatingHUDContentView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: viewModel.state.requiresExpandedInteractiveCard ? 18 : 22)
-                    .strokeBorder(borderColor, lineWidth: 1.0)
+                    .fill(Color.black.opacity(0.28))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: viewModel.state.requiresExpandedInteractiveCard ? 18 : 22)
+                    .strokeBorder(borderColor, lineWidth: 1.2)
             )
 
             contentBody
                 .padding(.horizontal, viewModel.state.requiresExpandedInteractiveCard ? 16 : 14)
-                .padding(.vertical, viewModel.state.requiresExpandedInteractiveCard ? 14 : 9)
+                .padding(.vertical, viewModel.state.requiresExpandedInteractiveCard ? 14 : 8)
         }
-        .shadow(color: .black.opacity(0.28), radius: 16, y: 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .shadow(color: .black.opacity(0.32), radius: 14, y: 5)
     }
 
     private var borderColor: Color {
         switch viewModel.state {
         case .awaitingApproval(let req) where req.isDestructive:
-            return Color.red.opacity(0.65)
+            return Color.red.opacity(0.75)
         case .paused:
-            return Color.orange.opacity(0.60)
+            return Color.orange.opacity(0.70)
         case .listening:
-            return Color.cyan.opacity(0.60)
+            return Color.cyan.opacity(0.75)
+        case .idle:
+            return viewModel.telemetry.isScreenWatching
+                ? Color.green.opacity(0.45)
+                : Color.white.opacity(0.24)
         default:
-            return Color.white.opacity(0.18)
+            return Color.cyan.opacity(0.45)
         }
     }
 
@@ -93,7 +132,55 @@ private struct FloatingHUDContentView: View {
     private var contentBody: some View {
         switch viewModel.state {
         case .idle:
-            EmptyView()
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(viewModel.telemetry.isScreenWatching ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.cyan)
+
+                Text("Uprise")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text(viewModel.telemetry.isScreenWatching ? "Ekran İzleniyor" : "İzleme Kapalı")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(viewModel.telemetry.isScreenWatching ? Color.green.opacity(0.95) : Color.white.opacity(0.72))
+
+                Spacer(minLength: 4)
+
+                Button {
+                    viewModel.actions.onToggleScreenWatch?()
+                } label: {
+                    Image(systemName: viewModel.telemetry.isScreenWatching ? "eye.fill" : "eye.slash")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(viewModel.telemetry.isScreenWatching ? .green : .white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                .help("Ekran İzlemeyi Aç / Kapa")
+
+                Button {
+                    viewModel.actions.onToggleVoice?()
+                } label: {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                }
+                .buttonStyle(.plain)
+                .help("Sesli Dinle (veya Sağ Option'a basılı tutun)")
+
+                Button {
+                    viewModel.actions.onOpenSettings?()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+                .help("Uprise Ayarları ve İzinler")
+            }
 
         case .listening(let level):
             HStack(spacing: 10) {
@@ -102,27 +189,31 @@ private struct FloatingHUDContentView: View {
                     .frame(width: 9, height: 9)
                 Text("Dinleniyor...")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.white)
                 GeometryReader { geo in
                     Capsule()
-                        .fill(Color.white.opacity(0.15))
+                        .fill(Color.white.opacity(0.18))
                         .overlay(alignment: .leading) {
                             Capsule()
                                 .fill(Color.cyan)
-                                .frame(width: max(8, geo.size.width * CGFloat(min(1, max(0.05, level)))))
+                                .frame(width: max(8, geo.size.width * CGFloat(min(1, max(0.08, level)))))
                         }
                 }
-                .frame(width: 72, height: 6)
+                .frame(width: 78, height: 6)
             }
 
         case .shortStatus(let text):
             if text.count <= 120 && !text.contains("\n") {
                 HStack(spacing: 8) {
+                    Circle()
+                        .fill(viewModel.telemetry.isScreenWatching ? Color.green : Color.cyan)
+                        .frame(width: 7, height: 7)
                     Image(systemName: "sparkles")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.cyan)
                     Text(text)
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -137,11 +228,13 @@ private struct FloatingHUDContentView: View {
                     .foregroundStyle(.mint)
                 Text("\(step)/\(total)")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.mint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.mint.opacity(0.18), in: Capsule())
                 Text(label)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -166,6 +259,7 @@ private struct FloatingHUDContentView: View {
                 ScrollView {
                     Text(summary)
                         .font(.system(size: 12.5))
+                        .foregroundStyle(.white)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -189,7 +283,7 @@ private struct FloatingHUDContentView: View {
                         .foregroundStyle(req.isDestructive ? .red : .yellow)
                     Text(req.title)
                         .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(req.isDestructive ? .red : .primary)
+                        .foregroundStyle(req.isDestructive ? .red : .white)
                     Spacer()
                 }
 
@@ -197,6 +291,7 @@ private struct FloatingHUDContentView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(req.summary)
                             .font(.system(size: 12.5))
+                            .foregroundStyle(.white)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -210,6 +305,7 @@ private struct FloatingHUDContentView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(target.fullPath)
                                             .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(.white)
                                             .textSelection(.enabled)
                                         Text(target.formattedByteSize)
                                             .font(.system(size: 11))
@@ -225,6 +321,7 @@ private struct FloatingHUDContentView: View {
                 if req.isDestructive && req.allowPermanentDeleteOption {
                     Toggle("Çöp Kutusu yerine kalıcı olarak sil (geri alınamaz)", isOn: $viewModel.allowPermanentDelete)
                         .font(.system(size: 11.5))
+                        .foregroundStyle(.white)
                         .toggleStyle(.checkbox)
                 }
 
@@ -275,6 +372,7 @@ private struct FloatingHUDContentView: View {
             ScrollView {
                 Text(localizedMarkdown(markdown))
                     .font(.system(size: 13))
+                    .foregroundStyle(.white)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -292,16 +390,17 @@ private struct FloatingHUDContentView: View {
 
 /// Window 2 of the Two-Window HUD:
 /// `.nonactivatingPanel` NSPanel that NEVER steals keyboard focus from the active macOS application.
-/// - Compact top-center frosted glass pill (`ignoresMouseEvents = true`) for short status / listening / progress.
-/// - Smoothly expands into a scrollable interactive card (`ignoresMouseEvents = false`) for long notes, Markdown,
-///   checkpoints, or destructive deletion approval cards.
-/// - Automatically hides whenever external DynaMac HUD is connected over `/tmp/uprise_hud.sock`.
+/// - Positioned cleanly below the macOS menu bar & notch/DynaMac at elevated status-bar level so it is ALWAYS visible.
+/// - Stays visible as a compact glass status pill in idle mode (configurable) showing live Screen Watch & Mic status.
+/// - Smoothly expands into a scrollable interactive card for long Markdown responses, checkpoints, or deletion locks.
+/// - Automatically hides only if an external DynaMac client explicitly connects over `/tmp/uprise_hud.sock`.
 @MainActor
 public final class FloatingStatusPanel: NSPanel {
     private let viewModel = FloatingHUDViewModel()
     private let hostingView: NSHostingView<FloatingHUDContentView>
     private let mapper = CoordinateMapper()
     private var autoHideTask: Task<Void, Never>?
+    private var lastShouldShowLocally: Bool = true
 
     public init(actions: FloatingHUDActions = FloatingHUDActions()) {
         self.viewModel.actions = actions
@@ -309,26 +408,33 @@ public final class FloatingStatusPanel: NSPanel {
         self.hostingView = NSHostingView(rootView: contentView)
 
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 42),
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 40),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
-        self.level = .floating
+        // Elevate cleanly above normal app windows and menu-bar overlays without blocking full-screen alerts.
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
         self.isFloatingPanel = true
         self.hidesOnDeactivate = false
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
-        self.ignoresMouseEvents = true
-        self.isMovableByWindowBackground = false
+        self.ignoresMouseEvents = false
+        self.isMovableByWindowBackground = true
         self.isReleasedWhenClosed = false
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
+            .stationary,
             .ignoresCycle
         ]
+
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.frame = NSRect(origin: .zero, size: CGSize(width: 320, height: 40))
         self.contentView = hostingView
     }
 
@@ -343,9 +449,19 @@ public final class FloatingStatusPanel: NSPanel {
         viewModel.actions = actions
     }
 
+    /// Updates ambient telemetry (screen watch dot, frame count, always-visible preference) and refreshes visibility.
+    public func updateTelemetry(_ telemetry: FloatingHUDTelemetry) {
+        let visibilityChanged = (viewModel.telemetry.alwaysShowIdlePill != telemetry.alwaysShowIdlePill)
+        viewModel.telemetry = telemetry
+        if visibilityChanged || (viewModel.state == .idle && telemetry.alwaysShowIdlePill && !isVisible) {
+            apply(state: viewModel.state, shouldShowLocally: lastShouldShowLocally)
+        }
+    }
+
     /// Updates HUD state and respects DynaMac takeover (`shouldShowLocally == false` automatically hides panel).
     public func apply(state: UpriseHUDState, shouldShowLocally: Bool) {
         autoHideTask?.cancel()
+        lastShouldShowLocally = shouldShowLocally
         viewModel.state = state
 
         guard shouldShowLocally else {
@@ -353,25 +469,35 @@ public final class FloatingStatusPanel: NSPanel {
             return
         }
 
-        if case .idle = state {
+        if case .idle = state, !viewModel.telemetry.alwaysShowIdlePill {
             orderOut(nil)
             return
         }
 
         let expanded = state.requiresExpandedInteractiveCard
-        self.ignoresMouseEvents = !expanded
+        // Compact transient statuses & listening pass clicks through; idle pill micro-buttons & expanded cards accept clicks without stealing focus.
+        switch state {
+        case .idle:
+            self.ignoresMouseEvents = false
+        case .listening, .projectProgress:
+            self.ignoresMouseEvents = true
+        case .shortStatus:
+            self.ignoresMouseEvents = !expanded
+        case .longNote, .awaitingApproval, .paused:
+            self.ignoresMouseEvents = false
+        }
 
         let targetSize: CGSize
         switch state {
         case .idle:
-            targetSize = CGSize(width: 280, height: 40)
+            targetSize = CGSize(width: 310, height: 38)
         case .listening:
-            targetSize = CGSize(width: 250, height: 40)
+            targetSize = CGSize(width: 265, height: 40)
         case .shortStatus(let txt) where !expanded:
-            let estimatedW = min(520, max(210, CGFloat(txt.count) * 7.6 + 66))
+            let estimatedW = min(560, max(230, CGFloat(txt.count) * 7.8 + 82))
             targetSize = CGSize(width: estimatedW, height: 40)
         case .projectProgress(_, _, let label):
-            let estimatedW = min(560, max(280, CGFloat(label.count) * 7.4 + 130))
+            let estimatedW = min(580, max(290, CGFloat(label.count) * 7.6 + 135))
             targetSize = CGSize(width: estimatedW, height: 42)
         case .awaitingApproval(let req):
             let extraTargetHeight = CGFloat(min(req.destructiveTargets.count, 4) * 34)
@@ -379,35 +505,32 @@ public final class FloatingStatusPanel: NSPanel {
         case .paused:
             targetSize = CGSize(width: 500, height: 240)
         case .longNote, .shortStatus:
-            targetSize = CGSize(width: 540, height: 320)
+            targetSize = CGSize(width: 560, height: 330)
         }
 
         let targetFrame = computeTopCenterFrame(for: targetSize)
         if !isVisible {
             setFrame(targetFrame, display: true)
-            alphaValue = 0.0
+            hostingView.frame = NSRect(origin: .zero, size: targetSize)
+            alphaValue = 1.0
             orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                self.animator().alphaValue = 1.0
-            }
         } else {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
+                ctx.duration = 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 self.animator().setFrame(targetFrame, display: true)
                 self.animator().alphaValue = 1.0
             }
+            hostingView.frame = NSRect(origin: .zero, size: targetSize)
         }
 
-        // Auto-fade ephemeral short statuses after 5 seconds (never auto-hide approvals/pauses/long notes).
+        // Return ephemeral short status pills gracefully to idle pill after 6 seconds (never auto-hide cards/approvals/pauses).
         if case .shortStatus(let text) = state, !expanded, !text.hasSuffix("...") {
             autoHideTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(6))
                 guard let self, !Task.isCancelled else { return }
                 if case .shortStatus(let current) = self.viewModel.state, current == text {
-                    self.orderOut(nil)
+                    self.apply(state: .idle, shouldShowLocally: self.lastShouldShowLocally)
                 }
             }
         }
@@ -418,8 +541,8 @@ public final class FloatingStatusPanel: NSPanel {
         let primary = mapper.resolveDisplay(displayID: nil, in: displays)
         let primaryHeight = mapper.primaryDisplayHeight(in: displays)
 
-        // Place directly below menu bar / notch safe inset on the primary display using CGDisplayBounds math.
-        let topMargin: CGFloat = max(36.0, primary.safeTopInset + 10.0)
+        // Place clearly below the macOS menu bar, MacBook notch, and DynaMac notch area (56pt+ top clearance).
+        let topMargin: CGFloat = max(56.0, primary.safeTopInset + 20.0)
         let cgOriginX = primary.bounds.origin.x + (primary.bounds.width - size.width) * 0.5
         let cgOriginY = primary.bounds.origin.y + topMargin
         let cgRect = CGRect(x: cgOriginX, y: cgOriginY, width: size.width, height: size.height)
