@@ -1,8 +1,12 @@
 import Foundation
 import Testing
+#if canImport(CoreControl)
 @testable import AgentCore
 @testable import CoreControl
 @testable import Presentation
+#else
+@testable import Uprise
+#endif
 
 @Suite("DestructiveGuard & SafetyGate Tests (Unbypassable Even in Turbo Mode)")
 struct DestructiveGuardTests {

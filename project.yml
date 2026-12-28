@@ -22,13 +22,14 @@ targets:
     platform: macOS
     deploymentTarget: "15.0"
     sources:
-      - path: Sources/CoreControl
-      - path: Sources/CoreCapture
-      - path: Sources/Presentation
-      - path: Sources/AgentCore
-      - path: Sources/Backends
-      - path: Sources/App
-      - path: Config/trusted_mcp_catalog.json
+      - path: Uprise/CoreControl
+      - path: Uprise/CoreCapture
+      - path: Uprise/Presentation
+      - path: Uprise/AgentCore
+      - path: Uprise/Backends
+      - path: Uprise/App
+      - path: Uprise/Assets.xcassets
+      - path: Uprise/Resources/trusted_mcp_catalog.json
         buildPhase: resources
     settings:
       base:

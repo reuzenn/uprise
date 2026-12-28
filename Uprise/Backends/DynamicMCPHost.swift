@@ -1,6 +1,8 @@
 import Foundation
 import os
+#if canImport(AgentCore)
 import AgentCore
+#endif
 
 /// Entry from `Config/trusted_mcp_catalog.json`.
 public struct TrustedMCPCatalogEntry: Codable, Sendable, Equatable, Identifiable {

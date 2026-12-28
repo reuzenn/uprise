@@ -2,11 +2,21 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+#if canImport(AgentCore)
 import AgentCore
+#endif
+#if canImport(Backends)
 import Backends
+#endif
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// Central `@MainActor` coordinator orchestrating all Uprise subsystems:
 /// Permissions, Power Assertions, KillSwitchTap, ScreenStreamer, RegionZoomer, MicStreamer,

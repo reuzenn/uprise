@@ -7,7 +7,9 @@ import ImageIO
 import os
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Configuration for change-gated macOS screen streaming.
 public struct ScreenStreamConfig: Sendable, Equatable {

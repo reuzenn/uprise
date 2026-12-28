@@ -2,9 +2,11 @@
 .swiftpm/
 build/
 dist/
-*.xcodeproj/
-*.xcworkspace/
 DerivedData/
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
 .DS_Store
 *.dSYM
 *.swp

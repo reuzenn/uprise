@@ -2,7 +2,9 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Callbacks triggered when the user clicks buttons inside the expanded interactive FloatingStatusPanel card.
 public struct FloatingHUDActions: Sendable {

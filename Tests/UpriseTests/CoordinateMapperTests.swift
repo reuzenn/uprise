@@ -1,8 +1,12 @@
 import CoreGraphics
 import Foundation
 import Testing
+#if canImport(CoreControl)
 @testable import CoreControl
 @testable import CoreCapture
+#else
+@testable import Uprise
+#endif
 
 @Suite("CoordinateMapper, KillSwitch & FrameDiff Tests")
 struct CoordinateMapperTests {

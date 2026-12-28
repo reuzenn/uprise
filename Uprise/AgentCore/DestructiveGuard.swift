@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// Result of inspecting an action across any of the 3 channels (Shell, GUI/Finder, MCP).
 public struct DestructiveViolation: Sendable, Equatable {

@@ -1,0 +1,115 @@
+{
+  "catalogVersion": "1.0.0",
+  "servers": [
+    {
+      "id": "blender-mcp",
+      "name": "Blender MCP",
+      "description": "Blender 3D sahne, model, materyal ve render otomasyonu için resmi topluluk MCP sunucusu.",
+      "command": "uvx",
+      "args": ["blender-mcp"],
+      "env": {},
+      "requiredBinaries": ["uvx"],
+      "installHints": [
+        "brew install uv",
+        "uvx blender-mcp --help"
+      ],
+      "triggerBundleIdentifiers": [
+        "org.blenderfoundation.blender"
+      ],
+      "triggerKeywords": [
+        "blender",
+        "3d model",
+        "3d sahne",
+        "mesh",
+        "rigging",
+        "shader",
+        "render",
+        "glb",
+        "fbx"
+      ],
+      "trustedSource": "https://github.com/ahujasid/blender-mcp",
+      "autoInstallAllowedInTurbo": true
+    },
+    {
+      "id": "filesystem-mcp",
+      "name": "Filesystem MCP",
+      "description": "Belirlenen proje dizinlerinde güvenli dosya okuma, yazma ve dizin listeleme MCP sunucusu.",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": {},
+      "requiredBinaries": ["npx"],
+      "installHints": [
+        "brew install node"
+      ],
+      "triggerBundleIdentifiers": [],
+      "triggerKeywords": [
+        "filesystem mcp",
+        "proje dosyaları"
+      ],
+      "trustedSource": "https://github.com/modelcontextprotocol/servers",
+      "autoInstallAllowedInTurbo": true
+    },
+    {
+      "id": "git-mcp",
+      "name": "Git MCP",
+      "description": "Git deposu durum, diff, commit ve dal yönetimi için güvenilir MCP sunucusu.",
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "."],
+      "env": {},
+      "requiredBinaries": ["uvx"],
+      "installHints": [
+        "brew install uv"
+      ],
+      "triggerBundleIdentifiers": [],
+      "triggerKeywords": [
+        "git mcp",
+        "commit geçmişi",
+        "repository"
+      ],
+      "trustedSource": "https://github.com/modelcontextprotocol/servers",
+      "autoInstallAllowedInTurbo": true
+    },
+    {
+      "id": "fetch-mcp",
+      "name": "Fetch MCP",
+      "description": "Web belgelerini Markdown olarak çeken güvenilir MCP sunucusu.",
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "env": {},
+      "requiredBinaries": ["uvx"],
+      "installHints": [
+        "brew install uv"
+      ],
+      "triggerBundleIdentifiers": [],
+      "triggerKeywords": [
+        "fetch mcp",
+        "web dokümantasyonu"
+      ],
+      "trustedSource": "https://github.com/modelcontextprotocol/servers",
+      "autoInstallAllowedInTurbo": true
+    },
+    {
+      "id": "xcode-mcp",
+      "name": "Xcode Build MCP",
+      "description": "Xcode projelerini derlemek, test etmek ve simülatörleri yönetmek için güvenilir MCP sunucusu.",
+      "command": "npx",
+      "args": ["-y", "xcodebuildmcp@latest"],
+      "env": {},
+      "requiredBinaries": ["npx"],
+      "installHints": [
+        "brew install node"
+      ],
+      "triggerBundleIdentifiers": [
+        "com.apple.dt.Xcode"
+      ],
+      "triggerKeywords": [
+        "xcode",
+        "xcodeproj",
+        "ios simulator",
+        "xcodebuild"
+      ],
+      "trustedSource": "https://github.com/cameroncooke/XcodeBuildMCP",
+      "autoInstallAllowedInTurbo": true
+    }
+  ]
+}

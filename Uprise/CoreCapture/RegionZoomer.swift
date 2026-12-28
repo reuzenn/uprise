@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Result returned by the `zoom_region(x, y, w, h)` tool for 1:1 Retina inspection of opaque
 /// Metal/OpenGL windows (e.g. Blender, Unity, games) where the Accessibility tree is sparse.

@@ -1,8 +1,12 @@
 import Foundation
 import Testing
+#if canImport(CoreControl)
 @testable import AgentCore
 @testable import CoreCapture
 @testable import CoreControl
+#else
+@testable import Uprise
+#endif
 
 @Suite("TaskLedger (uprise_plan.md) & Checkpoint / Resume Diff Tests")
 struct TaskLedgerTests {

@@ -2,7 +2,9 @@ import CoreGraphics
 import Darwin
 import Foundation
 import os
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Operating safety profile: Normal asks confirmation for shell/MCP/system changes;
 /// Turbo automates safe work while keeping the Swift-hardcoded deletion lock permanently active.

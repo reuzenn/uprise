@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Input snapshot assembled strictly in read-only mode (ZERO mouse/keyboard events) on Double-Esc.
 public struct CheckpointSnapshot: Sendable {

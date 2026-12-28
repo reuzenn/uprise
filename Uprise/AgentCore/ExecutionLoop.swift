@@ -1,9 +1,15 @@
 import CoreGraphics
 import Foundation
 import os
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// A tool call issued by the model backend (Gemini Live or compatible backend).
 public struct AgentToolCall: Codable, Sendable, Equatable {

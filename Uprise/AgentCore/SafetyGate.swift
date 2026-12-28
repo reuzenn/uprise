@@ -1,7 +1,11 @@
 import Foundation
 import os
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// Single-use cryptographic approval token granted exclusively after explicit user confirmation.
 public struct SingleUseApprovalToken: Sendable, Equatable {

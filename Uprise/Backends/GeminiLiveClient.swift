@@ -1,7 +1,11 @@
 import Foundation
 import os
+#if canImport(AgentCore)
 import AgentCore
+#endif
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
 
 public enum GeminiLiveError: Error, LocalizedError, Sendable {
     case missingAPIKey

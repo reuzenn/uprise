@@ -1,6 +1,8 @@
 import Foundation
 import os
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
 
 /// Diagnosis emitted by StuckDetector after every executed tool step.
 public enum StuckDiagnosis: Sendable, Equatable {

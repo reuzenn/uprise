@@ -18,7 +18,7 @@ let package = Package(
     targets: [
         .target(
             name: "CoreControl",
-            path: "Sources/CoreControl",
+            path: "Uprise/CoreControl",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],
@@ -32,7 +32,7 @@ let package = Package(
         .target(
             name: "CoreCapture",
             dependencies: ["CoreControl"],
-            path: "Sources/CoreCapture",
+            path: "Uprise/CoreCapture",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],
@@ -51,7 +51,7 @@ let package = Package(
         .target(
             name: "Presentation",
             dependencies: ["CoreControl"],
-            path: "Sources/Presentation",
+            path: "Uprise/Presentation",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],
@@ -64,7 +64,7 @@ let package = Package(
         .target(
             name: "AgentCore",
             dependencies: ["CoreControl", "CoreCapture", "Presentation"],
-            path: "Sources/AgentCore",
+            path: "Uprise/AgentCore",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
@@ -72,7 +72,7 @@ let package = Package(
         .target(
             name: "Backends",
             dependencies: ["CoreControl", "CoreCapture", "Presentation", "AgentCore"],
-            path: "Sources/Backends",
+            path: "Uprise/Backends",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],
@@ -89,7 +89,7 @@ let package = Package(
                 "AgentCore",
                 "Backends"
             ],
-            path: "Sources/App",
+            path: "Uprise/App",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],

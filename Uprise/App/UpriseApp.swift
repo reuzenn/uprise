@@ -1,11 +1,21 @@
 import AppKit
 import Foundation
 import SwiftUI
+#if canImport(AgentCore)
 import AgentCore
+#endif
+#if canImport(Backends)
 import Backends
+#endif
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// Native entrypoint supporting BOTH:
 /// 1. Headless `--mcp-stdio` JSON-RPC 2.0 MCP Server mode (for Antigravity IDE / CLI integration).

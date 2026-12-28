@@ -1,8 +1,12 @@
 import Darwin
 import Foundation
 import Testing
+#if canImport(CoreControl)
 @testable import AgentCore
 @testable import Presentation
+#else
+@testable import Uprise
+#endif
 
 @Suite("IntentRouter, StuckDetector & DynaMac IPC Bridge Tests")
 struct IntentRouterTests {

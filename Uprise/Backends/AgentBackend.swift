@@ -1,7 +1,11 @@
 import Foundation
 import Security
+#if canImport(AgentCore)
 import AgentCore
+#endif
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
 
 /// JSON Schema property descriptor for Gemini Live function declarations and MCP tool schemas.
 public struct ToolPropertySchema: Codable, Sendable, Equatable {

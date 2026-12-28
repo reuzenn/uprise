@@ -1,10 +1,14 @@
 import Foundation
 import Testing
+#if canImport(CoreControl)
 @testable import AgentCore
 @testable import Backends
 @testable import CoreCapture
 @testable import CoreControl
 @testable import Presentation
+#else
+@testable import Uprise
+#endif
 
 @Suite("Backends: GeminiLive TEXT-Only, Antigravity MCP & DynamicMCPHost Tests")
 struct BackendsTests {

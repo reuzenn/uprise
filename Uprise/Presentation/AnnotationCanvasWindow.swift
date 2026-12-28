@@ -1,7 +1,9 @@
 import AppKit
 import CoreGraphics
 import Foundation
+#if canImport(CoreControl)
 import CoreControl
+#endif
 
 /// Native CoreGraphics drawing surface for Window 1 (`AnnotationCanvasWindow`).
 /// Renders normalized 0...1000 circles, boxes, arrows, labels, and virtual cursors cleanly on Retina displays.

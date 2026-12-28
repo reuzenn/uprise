@@ -2,10 +2,18 @@ import CoreGraphics
 import Darwin
 import Foundation
 import os
+#if canImport(AgentCore)
 import AgentCore
+#endif
+#if canImport(CoreCapture)
 import CoreCapture
+#endif
+#if canImport(CoreControl)
 import CoreControl
+#endif
+#if canImport(Presentation)
 import Presentation
+#endif
 
 /// Outbound JSON-RPC 2.0 MCP Server exposing Uprise's native macOS screen capture, input synthesis,
 /// Retina `zoom_region`, full-screen overlay drawing, and `uprise_plan.md` tools to Antigravity IDE / CLI
