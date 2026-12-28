@@ -52,18 +52,64 @@ struct UpriseMain {
     }
 }
 
+@MainActor
+private final class UpriseAppRuntime {
+    static let shared = UpriseAppRuntime()
+
+    let coordinator = SessionCoordinator()
+    private var settingsWindow: NSWindow?
+
+    func launchBootstrapAndWizard() {
+        Task { @MainActor in
+            await coordinator.bootstrap()
+            if coordinator.needsInitialSetup {
+                showSettingsWindow()
+            }
+        }
+    }
+
+    func showSettingsWindow() {
+        if let existing = settingsWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let hosting = NSHostingView(
+            rootView: UpriseSettingsView(coordinator: coordinator)
+                .frame(minWidth: 660, minHeight: 520)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 540),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Uprise Ayarları ve İzin Sihirbazı"
+        window.contentView = hosting
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        self.settingsWindow = window
+    }
+}
+
+@MainActor
+private final class UpriseAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UpriseAppRuntime.shared.launchBootstrapAndWizard()
+    }
+}
+
 struct UpriseDesktopApp: App {
-    @StateObject private var coordinator = SessionCoordinator()
-    @Environment(\.openWindow) private var openWindow
+    @NSApplicationDelegateAdaptor(UpriseAppDelegate.self) private var appDelegate
+    @ObservedObject private var coordinator = UpriseAppRuntime.shared.coordinator
 
     var body: some Scene {
         MenuBarExtra {
             UpriseMenuBarView(coordinator: coordinator) {
-                openWindow(id: "uprise-settings")
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .task {
-                await coordinator.bootstrap()
+                UpriseAppRuntime.shared.showSettingsWindow()
             }
         } label: {
             HStack(spacing: 4) {
@@ -74,15 +120,6 @@ struct UpriseDesktopApp: App {
             }
         }
         .menuBarExtraStyle(.window)
-
-        Window("Uprise Ayarları ve İzin Sihirbazı", id: "uprise-settings") {
-            UpriseSettingsView(coordinator: coordinator)
-                .frame(minWidth: 640, minHeight: 500)
-                .task {
-                    await coordinator.bootstrap()
-                }
-        }
-        .windowResizability(.contentSize)
     }
 }
 

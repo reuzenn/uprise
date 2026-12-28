@@ -277,6 +277,19 @@ public final class SessionCoordinator: ObservableObject {
         if perms.microphone {
             startMicrophoneIfPermitted()
         }
+
+        let hasAPIKey = !(secretStore.readGeminiAPIKey() ?? "").isEmpty
+        if !perms.allGranted {
+            hudBridge.publish(.shortStatus("Uprise hazır — eksik izinler için sihirbaz açılıyor"))
+        } else if !hasAPIKey {
+            hudBridge.publish(.shortStatus("Uprise hazır — GEMINI_API_KEY bekleniyor"))
+        } else {
+            hudBridge.publish(.shortStatus("Uprise hazır"))
+        }
+    }
+
+    public var needsInitialSetup: Bool {
+        !permissionManager.status.allGranted || (secretStore.readGeminiAPIKey() ?? "").isEmpty
     }
 
     public func refreshPermissionsAndServices() async {
