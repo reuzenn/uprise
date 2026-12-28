@@ -1,0 +1,62 @@
+name: Uprise
+options:
+  bundleIdPrefix: com.uprise
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ARCHS: arm64
+    PRODUCT_NAME: Uprise
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Uprise:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/CoreControl
+      - path: Sources/CoreCapture
+      - path: Sources/Presentation
+      - path: Sources/AgentCore
+      - path: Sources/Backends
+      - path: Sources/App
+      - path: Config/trusted_mcp_catalog.json
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.uprise.app
+        INFOPLIST_FILE: Config/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/Uprise.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Uprise Local Dev"
+        ENABLE_HARDENED_RUNTIME: YES
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+    dependencies:
+      - sdk: ScreenCaptureKit.framework
+      - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudio.framework
+      - sdk: ApplicationServices.framework
+      - sdk: IOKit.framework
+      - sdk: Security.framework
+      - sdk: Carbon.framework
+
+  UpriseTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Tests/UpriseTests
+    dependencies:
+      - target: Uprise
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.uprise.tests

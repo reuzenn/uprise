@@ -1,0 +1,535 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import os
+import AgentCore
+import CoreCapture
+import CoreControl
+import Presentation
+
+/// Outbound JSON-RPC 2.0 MCP Server exposing Uprise's native macOS screen capture, input synthesis,
+/// Retina `zoom_region`, full-screen overlay drawing, and `uprise_plan.md` tools to Antigravity IDE / CLI
+/// over BOTH `stdio` (`Uprise --mcp-stdio`) and `localhost` HTTP/TCP (`127.0.0.1:47891`).
+public final class AntigravityMCPServer: @unchecked Sendable {
+    public static let protocolVersion = "2024-11-05"
+    public static let defaultLocalhostPort: UInt16 = 47891
+
+    private struct SharedState: Sendable {
+        var activeLedger: TaskLedger?
+        var serverFD: Int32 = -1
+        var isLocalhostRunning: Bool = false
+    }
+
+    private let screenStreamer: ScreenStreamer
+    private let regionZoomer: RegionZoomer
+    private let inputSynthesizer: InputSynthesizer
+    private let accessibilityInspector: AccessibilityInspector
+    private let systemNavigator: SystemNavigator
+    private let safetyGate: SafetyGate
+    private let hudBridge: HUDStateBridge
+    private let lock = OSAllocatedUnfairLock(initialState: SharedState())
+    private var acceptThread: Thread?
+
+    public init(
+        screenStreamer: ScreenStreamer,
+        regionZoomer: RegionZoomer,
+        inputSynthesizer: InputSynthesizer,
+        accessibilityInspector: AccessibilityInspector,
+        systemNavigator: SystemNavigator,
+        safetyGate: SafetyGate,
+        hudBridge: HUDStateBridge,
+        activeLedger: TaskLedger? = nil
+    ) {
+        self.screenStreamer = screenStreamer
+        self.regionZoomer = regionZoomer
+        self.inputSynthesizer = inputSynthesizer
+        self.accessibilityInspector = accessibilityInspector
+        self.systemNavigator = systemNavigator
+        self.safetyGate = safetyGate
+        self.hudBridge = hudBridge
+        self.lock.withLock { $0.activeLedger = activeLedger }
+    }
+
+    deinit {
+        stopLocalhostServer()
+    }
+
+    public func setActiveLedger(_ ledger: TaskLedger?) {
+        lock.withLock { $0.activeLedger = ledger }
+    }
+
+    /// Generates a ready-to-use `~/.gemini/config/mcp_config.json` configuration snippet for Antigravity IDE/CLI.
+    public static func generateAntigravityMCPConfigSnippet(
+        executablePath: String = "/Applications/Uprise.app/Contents/MacOS/Uprise",
+        localhostPort: UInt16 = defaultLocalhostPort
+    ) -> String {
+        """
+        {
+          "mcpServers": {
+            "uprise": {
+              "command": "\(executablePath)",
+              "args": ["--mcp-stdio"],
+              "env": {
+                "UPRISE_MCP_PORT": "\(localhostPort)"
+              }
+            }
+          }
+        }
+        """
+    }
+
+    /// Tools exposed by Uprise to external Antigravity / MCP clients.
+    public static let exposedTools: [ToolDeclaration] = [
+        ToolDeclaration(
+            name: "uprise_capture_screen",
+            description: "Uprise ve DynaMac pencerelerini dışlayarak canlı macOS ekran görüntüsü ve AX ağacı özeti yakalar.",
+            properties: [
+                "display_id": .init(type: "integer", description: "Opsiyonel hedef ekran ID.")
+            ]
+        ),
+        ToolDeclaration(
+            name: "uprise_zoom_region",
+            description: "0..1000 normalize bölgeyi orijinal 1:1 Retina netliğinde kırpar (Blender/3D/Metal için).",
+            properties: [
+                "x": .init(type: "number", description: "Sol kenar (0..1000)."),
+                "y": .init(type: "number", description: "Üst kenar (0..1000)."),
+                "width": .init(type: "number", description: "Genişlik (0..1000)."),
+                "height": .init(type: "number", description: "Yükseklik (0..1000)."),
+                "display_id": .init(type: "integer", description: "Opsiyonel hedef ekran ID.")
+            ],
+            required: ["x", "y", "width", "height"]
+        ),
+        ToolDeclaration(
+            name: "uprise_click",
+            description: "İmleci yumuşak Bézier eğrisiyle (x, y) normalize koordinatına taşır ve tıklar.",
+            properties: [
+                "x": .init(type: "number", description: "Yatay koordinat (0..1000)."),
+                "y": .init(type: "number", description: "Dikey koordinat (0..1000)."),
+                "button": .init(type: "string", description: "left, right, center", enumValues: ["left", "right", "center"]),
+                "click_count": .init(type: "integer", description: "1 veya 2."),
+                "display_id": .init(type: "integer", description: "Opsiyonel hedef ekran ID."),
+                "target_label": .init(type: "string", description: "Tıklanan UI öğesinin etiketi.")
+            ],
+            required: ["x", "y"]
+        ),
+        ToolDeclaration(
+            name: "uprise_type_text",
+            description: "Türkçe Q ve Unicode destekli metni FocusGuard korumasıyla yazar.",
+            properties: [
+                "text": .init(type: "string", description: "Yazılacak metin."),
+                "expected_bundle_id": .init(type: "string", description: "FocusGuard için beklenen uygulama bundle ID.")
+            ],
+            required: ["text"]
+        ),
+        ToolDeclaration(
+            name: "uprise_press_shortcut",
+            description: "FocusGuard ve Finder silme kilidi korumalı klavye kısayolu gönderir.",
+            properties: [
+                "key": .init(type: "string", description: "Tuş adı."),
+                "modifiers": .init(type: "string", description: "Virgülle ayrılmış niteleyiciler (cmd,shift,option,ctrl)."),
+                "expected_bundle_id": .init(type: "string", description: "FocusGuard bundle ID.")
+            ],
+            required: ["key"]
+        ),
+        ToolDeclaration(
+            name: "uprise_open_app",
+            description: "NSWorkspace ve mdfind ile uygulamayı milisaniyede açar.",
+            properties: [
+                "name": .init(type: "string", description: "Uygulama adı veya bundle ID.")
+            ],
+            required: ["name"]
+        ),
+        ToolDeclaration(
+            name: "uprise_overlay_draw",
+            description: "Tıklama geçiren tam ekran katmanda daire, kutu, ok veya etiket çizer.",
+            properties: [
+                "shape": .init(type: "string", description: "circle, box, arrow, label, virtual_cursor, clear"),
+                "x": .init(type: "number", description: "x (0..1000)."),
+                "y": .init(type: "number", description: "y (0..1000)."),
+                "width": .init(type: "number", description: "Genişlik."),
+                "height": .init(type: "number", description: "Yükseklik."),
+                "label": .init(type: "string", description: "Etiket."),
+                "color": .init(type: "string", description: "Hex renk.")
+            ],
+            required: ["shape"]
+        ),
+        ToolDeclaration(
+            name: "uprise_plan_status",
+            description: "Aktif uprise_plan.md görev defterini okur veya kanıtlı durum güncellemesi yapar.",
+            properties: [
+                "action": .init(type: "string", description: "read | add | update", enumValues: ["read", "add", "update"]),
+                "task_id": .init(type: "string", description: "Güncellenecek adım ID (örn. T1)."),
+                "title": .init(type: "string", description: "Yeni adım başlığı."),
+                "status": .init(type: "string", description: "Yeni görev durumu."),
+                "proof": .init(type: "string", description: "[TEST EDİLDİ & ONAYLANDI] kanıtı.")
+            ],
+            required: ["action"]
+        )
+    ]
+
+    // MARK: - Transport 1: STDIO JSON-RPC 2.0 Loop (`Uprise --mcp-stdio`)
+
+    /// Blocking async stdio loop handling newline-delimited JSON-RPC 2.0 MCP frames from stdin → stdout.
+    public func runStdioLoop() async {
+        var buffer = Data()
+        var readBuf = [UInt8](repeating: 0, count: 8192)
+
+        while true {
+            let n = Darwin.read(STDIN_FILENO, &readBuf, readBuf.count)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                break // EOF or closed stdin
+            }
+            buffer.append(contentsOf: readBuf.prefix(n))
+
+            while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                let lineData = Data(buffer[..<newlineIndex])
+                buffer.removeSubrange(...newlineIndex)
+
+                let trimmed = lineData.filter { $0 != 0x0D }
+                guard !trimmed.isEmpty else { continue }
+
+                if let responseData = await handleJSONRPCMessage(trimmed) {
+                    var out = responseData
+                    out.append(0x0A)
+                    out.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        var written = 0
+                        while written < out.count {
+                            let res = Darwin.write(STDOUT_FILENO, base.advanced(by: written), out.count - written)
+                            if res <= 0 { break }
+                            written += res
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Transport 2: Localhost 127.0.0.1 HTTP/JSON-RPC 2.0 Server
+
+    /// Starts a lightweight localhost-only (`127.0.0.1`) HTTP JSON-RPC 2.0 MCP endpoint for live GUI sessions.
+    @discardableResult
+    public func startLocalhostServer(port: UInt16 = AntigravityMCPServer.defaultLocalhostPort) -> Bool {
+        if lock.withLock({ $0.isLocalhostRunning }) { return true }
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+
+        lock.withLock { state in
+            state.serverFD = fd
+            state.isLocalhostRunning = true
+        }
+
+        let thread = Thread { [weak self] in
+            self?.localhostAcceptLoop(serverFD: fd)
+        }
+        thread.name = "com.uprise.mcp.localhost"
+        thread.qualityOfService = .utility
+        self.acceptThread = thread
+        thread.start()
+        return true
+    }
+
+    public func stopLocalhostServer() {
+        let fd = lock.withLock { state -> Int32 in
+            state.isLocalhostRunning = false
+            let current = state.serverFD
+            state.serverFD = -1
+            return current
+        }
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        acceptThread = nil
+    }
+
+    private func localhostAcceptLoop(serverFD: Int32) {
+        while lock.withLock({ $0.isLocalhostRunning }) {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(serverFD, sockPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                if !lock.withLock({ $0.isLocalhostRunning }) { break }
+                if errno == EINTR { continue }
+                usleep(20_000)
+                continue
+            }
+
+            Task { [weak self] in
+                await self?.handleLocalhostHTTPConnection(clientFD: clientFD)
+            }
+        }
+    }
+
+    private func handleLocalhostHTTPConnection(clientFD: Int32) async {
+        defer { Darwin.close(clientFD) }
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        let bytesRead = Darwin.recv(clientFD, &buf, buf.count, 0)
+        guard bytesRead > 0 else { return }
+        raw.append(contentsOf: buf.prefix(bytesRead))
+
+        // Separate HTTP headers and JSON-RPC body (or accept raw JSON-RPC line directly).
+        let jsonBody: Data
+        if let separatorRange = raw.range(of: Data("\r\n\r\n".utf8)) {
+            jsonBody = Data(raw[separatorRange.upperBound...])
+        } else {
+            jsonBody = raw
+        }
+
+        let responseBody = (await handleJSONRPCMessage(jsonBody)) ?? Data("{\"jsonrpc\":\"2.0\",\"result\":{}}".utf8)
+        let httpHeader = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(responseBody.count)\r\nConnection: close\r\n\r\n"
+        var fullResponse = Data(httpHeader.utf8)
+        fullResponse.append(responseBody)
+
+        fullResponse.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                _ = Darwin.send(clientFD, base, fullResponse.count, 0)
+            }
+        }
+    }
+
+    // MARK: - JSON-RPC 2.0 Protocol Handler (Directly Unit-Testable)
+
+    public func handleJSONRPCMessage(_ requestData: Data) async -> Data? {
+        guard let req = try? JSONSerialization.jsonObject(with: requestData) as? [String: Any],
+              let method = req["method"] as? String else {
+            return Self.jsonRPCError(id: NSNull(), code: -32700, message: "Parse error")
+        }
+
+        let id = req["id"]
+        let params = (req["params"] as? [String: Any]) ?? [:]
+
+        // Notifications (no id) require no response.
+        if id == nil && method.hasPrefix("notifications/") {
+            return nil
+        }
+
+        let responseID: Any = id ?? NSNull()
+
+        switch method {
+        case "initialize":
+            let result: [String: Any] = [
+                "protocolVersion": Self.protocolVersion,
+                "capabilities": [
+                    "tools": ["listChanged": false]
+                ],
+                "serverInfo": [
+                    "name": "uprise-mcp",
+                    "version": "1.0.0"
+                ]
+            ]
+            return Self.jsonRPCResult(id: responseID, result: result)
+
+        case "ping":
+            return Self.jsonRPCResult(id: responseID, result: [:])
+
+        case "tools/list":
+            let tools = Self.exposedTools.map { $0.toMCPToolDictionary() }
+            return Self.jsonRPCResult(id: responseID, result: ["tools": tools])
+
+        case "tools/call":
+            guard let name = params["name"] as? String else {
+                return Self.jsonRPCError(id: responseID, code: -32602, message: "Missing tool name")
+            }
+            let rawArgs = (params["arguments"] as? [String: Any]) ?? [:]
+            let result = await executeExposedTool(name: name, arguments: rawArgs)
+            return Self.jsonRPCResult(id: responseID, result: result)
+
+        default:
+            return Self.jsonRPCError(id: responseID, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
+    private func executeExposedTool(name: String, arguments: [String: Any]) async -> [String: Any] {
+        func str(_ key: String) -> String? {
+            if let s = arguments[key] as? String { return s }
+            if let n = arguments[key] as? NSNumber { return n.stringValue }
+            return nil
+        }
+        func dbl(_ key: String, default fallback: Double = 0) -> Double {
+            if let n = arguments[key] as? NSNumber { return n.doubleValue }
+            if let s = arguments[key] as? String, let d = Double(s) { return d }
+            return fallback
+        }
+        func displayID() -> CGDirectDisplayID? {
+            if let n = arguments["display_id"] as? NSNumber { return n.uint32Value }
+            if let s = arguments["display_id"] as? String, let u = UInt32(s) { return u }
+            return nil
+        }
+
+        do {
+            switch name {
+            case "uprise_capture_screen":
+                let frame = try await screenStreamer.captureForcedFrame(displayID: displayID())
+                let ax = accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary() ?? ""
+                return [
+                    "content": [
+                        ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
+                        ["type": "text", "text": "Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
+                    ]
+                ]
+
+            case "uprise_zoom_region":
+                let rect = NormalizedRect(
+                    x: dbl("x"),
+                    y: dbl("y"),
+                    width: dbl("width", default: 250),
+                    height: dbl("height", default: 250),
+                    displayID: displayID()
+                )
+                let zoomed = try await regionZoomer.zoomRegion(rect)
+                return [
+                    "content": [
+                        ["type": "image", "data": zoomed.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
+                        ["type": "text", "text": "Retina 1:1 crop: \(zoomed.pixelWidth)x\(zoomed.pixelHeight) px"]
+                    ]
+                ]
+
+            case "uprise_click":
+                let pt = NormalizedPoint(x: dbl("x", default: 500), y: dbl("y", default: 500), displayID: displayID())
+                let label = str("target_label")
+                let frontBundle = accessibilityInspector.inspectFrontmostApplication()?.bundleIdentifier
+                let decision = await safetyGate.authorizeGUIClick(frontmostBundleID: frontBundle, targetLabel: label)
+                guard decision.approved else {
+                    return Self.mcpErrorContent(decision.reason)
+                }
+                let btn: CGMouseButton = (str("button") == "right") ? .right : ((str("button") == "center") ? .center : .left)
+                let count = Int(dbl("click_count", default: 1))
+                try await inputSynthesizer.click(
+                    at: pt,
+                    button: btn,
+                    clickCount: count,
+                    targetLabel: label,
+                    destructiveApprovalToken: decision.singleUseToken?.token
+                )
+                return Self.mcpTextContent("Tıklandı: (\(Int(pt.x)), \(Int(pt.y)))")
+
+            case "uprise_type_text":
+                let text = str("text") ?? ""
+                try await inputSynthesizer.typeText(text, expectedBundleID: str("expected_bundle_id"))
+                return Self.mcpTextContent("Yazıldı (\(text.count) karakter).")
+
+            case "uprise_press_shortcut":
+                let key = str("key") ?? ""
+                let mods = (str("modifiers") ?? "")
+                    .split(separator: ",")
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let expected = str("expected_bundle_id")
+                let frontBundle = expected ?? accessibilityInspector.inspectFrontmostApplication()?.bundleIdentifier
+                let decision = await safetyGate.authorizeGUIShortcut(frontmostBundleID: frontBundle, key: key, modifiers: mods)
+                guard decision.approved else {
+                    return Self.mcpErrorContent(decision.reason)
+                }
+                try await inputSynthesizer.pressShortcut(
+                    key: key,
+                    modifiers: mods,
+                    expectedBundleID: expected,
+                    destructiveApprovalToken: decision.singleUseToken?.token
+                )
+                return Self.mcpTextContent("Kısayol gönderildi: \(mods.joined(separator: "+"))+\(key)")
+
+            case "uprise_open_app":
+                let outcome = await systemNavigator.openApplication(nameOrBundleID: str("name") ?? "")
+                return outcome.success ? Self.mcpTextContent(outcome.message) : Self.mcpErrorContent(outcome.message)
+
+            case "uprise_overlay_draw":
+                let shape = (str("shape") ?? "circle").lowercased()
+                let color = str("color") ?? "#38BDF8"
+                let label = str("label")
+                let pt = NormalizedPoint(x: dbl("x", default: 500), y: dbl("y", default: 500), displayID: displayID())
+                let cmd: OverlayDrawingCommand
+                switch shape {
+                case "clear":
+                    cmd = OverlayDrawingCommand(primitives: [], clearExisting: true, durationSeconds: nil)
+                case "box":
+                    let rect = NormalizedRect(x: pt.x, y: pt.y, width: dbl("width", default: 120), height: dbl("height", default: 80), displayID: displayID())
+                    cmd = OverlayDrawingCommand(primitives: [.box(rect: rect, colorHex: color, label: label)])
+                case "label":
+                    cmd = OverlayDrawingCommand(primitives: [.label(at: pt, text: label ?? "", colorHex: color)])
+                default:
+                    cmd = OverlayDrawingCommand(primitives: [.circle(center: pt, radiusNormalized: 35, colorHex: color, label: label)])
+                }
+                hudBridge.publishOverlay(cmd)
+                return Self.mcpTextContent("Overlay çizildi.")
+
+            case "uprise_plan_status":
+                guard let ledger = lock.withLock({ $0.activeLedger }) else {
+                    return Self.mcpTextContent("Aktif uprise_plan.md defteri bulunmuyor.")
+                }
+                let action = (str("action") ?? "read").lowercased()
+                switch action {
+                case "read":
+                    return Self.mcpTextContent(ledger.renderMarkdown())
+                case "add":
+                    let title = str("title") ?? "Yeni adım"
+                    let item = try ledger.addTask(title: title)
+                    return Self.mcpTextContent("Eklendi: \(item.id) \(item.title)")
+                case "update":
+                    guard let id = str("task_id"),
+                          let statusRaw = str("status"),
+                          let status = LedgerTaskStatus.allCases.first(where: { $0.rawValue == statusRaw }) else {
+                        return Self.mcpErrorContent("Geçersiz task_id veya status.")
+                    }
+                    try ledger.updateTask(id: id, to: status, proof: str("proof"))
+                    return Self.mcpTextContent("Güncellendi: \(id) -> \(status.rawValue)")
+                default:
+                    return Self.mcpErrorContent("Geçersiz action: \(action)")
+                }
+
+            default:
+                return Self.mcpErrorContent("Bilinmeyen araç: \(name)")
+            }
+        } catch {
+            return Self.mcpErrorContent(error.localizedDescription)
+        }
+    }
+
+    private static func mcpTextContent(_ text: String) -> [String: Any] {
+        ["content": [["type": "text", "text": text]], "isError": false]
+    }
+
+    private static func mcpErrorContent(_ text: String) -> [String: Any] {
+        ["content": [["type": "text", "text": text]], "isError": true]
+    }
+
+    private static func jsonRPCResult(id: Any, result: [String: Any]) -> Data? {
+        let obj: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": result]
+        return try? JSONSerialization.data(withJSONObject: obj)
+    }
+
+    private static func jsonRPCError(id: Any, code: Int, message: String) -> Data? {
+        let obj: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": ["code": code, "message": message]
+        ]
+        return try? JSONSerialization.data(withJSONObject: obj)
+    }
+}
