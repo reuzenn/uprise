@@ -193,26 +193,26 @@ private struct FloatingHUDContentView: View {
 
         case .listening(let level):
             HStack(spacing: 9) {
-                Circle()
-                    .fill(Color.cyan)
-                    .frame(width: 9, height: 9)
+                // Live 5-bar mic equalizer ALWAYS visible so user instantly verifies mic hears them!
+                HStack(alignment: .center, spacing: 2.5) {
+                    ForEach(0..<5, id: \.self) { idx in
+                        let weights: [Float] = [0.55, 0.9, 1.0, 0.85, 0.5]
+                        let barLevel = max(0.16, min(1.0, level * weights[idx] * 1.4))
+                        Capsule()
+                            .fill(level > 0.06 ? Color.cyan : Color.white.opacity(0.35))
+                            .frame(width: 3, height: CGFloat(5.0 + barLevel * 14.0))
+                            .animation(.easeOut(duration: 0.08), value: level)
+                    }
+                }
+                .frame(width: 24, height: 20)
 
                 if viewModel.telemetry.liveTranscript.isEmpty {
-                    Text("Dinleniyor...")
+                    Text(level > 0.08 ? "Ses algılandı..." : "Dinleniyor, konuşun...")
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                    GeometryReader { geo in
-                        Capsule()
-                            .fill(Color.white.opacity(0.18))
-                            .overlay(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.cyan)
-                                    .frame(width: max(8, geo.size.width * CGFloat(min(1, max(0.08, level)))))
-                            }
-                    }
-                    .frame(width: 64, height: 6)
+                        .foregroundStyle(level > 0.08 ? .cyan : .white)
+                        .lineLimit(1)
                 } else {
-                    Text("🎙️ \(viewModel.telemetry.liveTranscript)")
+                    Text(viewModel.telemetry.liveTranscript)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -541,8 +541,8 @@ public final class FloatingStatusPanel: NSPanel {
             targetSize = CGSize(width: 310, height: 38)
         case .listening:
             let transcriptW = viewModel.telemetry.liveTranscript.isEmpty
-                ? 310
-                : min(520, max(320, CGFloat(viewModel.telemetry.liveTranscript.count) * 7.6 + 150))
+                ? 330
+                : min(560, max(340, CGFloat(viewModel.telemetry.liveTranscript.count) * 7.6 + 175))
             targetSize = CGSize(width: transcriptW, height: 40)
         case .shortStatus(let txt) where !expanded:
             let estimatedW = min(560, max(230, CGFloat(txt.count) * 7.8 + 82))

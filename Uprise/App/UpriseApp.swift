@@ -174,11 +174,41 @@ private struct UpriseMenuBarView: View {
             }
 
             if !coordinator.liveVoiceTranscript.isEmpty {
-                Text("🎙️ \(coordinator.liveVoiceTranscript)")
-                    .font(.caption)
+                Text("🎙️ Canlı: \(coordinator.liveVoiceTranscript)")
+                    .font(.caption.bold())
                     .foregroundStyle(.cyan)
-                    .lineLimit(2)
+                    .lineLimit(3)
+            } else if !coordinator.lastRecognizedTranscript.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("🗣️ Son algılanan söz:")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("\"\(coordinator.lastRecognizedTranscript)\"")
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .lineLimit(3)
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
             }
+
+            HStack(spacing: 8) {
+                Image(systemName: coordinator.liveMicLevel > 0.08 ? "waveform" : "mic")
+                    .font(.caption)
+                    .foregroundStyle(coordinator.liveMicLevel > 0.08 ? .cyan : .secondary)
+                ProgressView(value: Double(coordinator.liveMicLevel), total: 1.0)
+                    .tint(.cyan)
+                Toggle("Sadece Test", isOn: $coordinator.voiceTestOnlyMode)
+                    .toggleStyle(.checkbox)
+                    .font(.caption2)
+                    .help("Açıkken söylediklerinizi yalnızca ekrana yazar, Antigravity'ye göndermez")
+            }
+
+            Text("Ses: \(coordinator.micDiagnosticStatus)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
 
             Picker("Motor", selection: $coordinator.aiBackendMode) {
                 ForEach(AIBackendMode.allCases, id: \.self) { mode in

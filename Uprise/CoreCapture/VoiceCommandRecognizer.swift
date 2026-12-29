@@ -69,14 +69,17 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         var locale: SpeechLocaleOption = .turkish
         var isRunning: Bool = false
         var isCapturingSpeech: Bool = false
+        var isIntentionallyStopping: Bool = false
         var isPushToTalkPressed: Bool = false
         var isToggleListening: Bool = false
         var isMediaPlaying: Bool = false
         var lastMediaCheck: TimeInterval = 0
+        var lastLevelEmitAt: TimeInterval = 0
         var lastVoiceActivityAt: TimeInterval = 0
         var utteranceStartedAt: TimeInterval = 0
         var latestTranscript: String = ""
-        var vadThreshold: Float = 0.032
+        var vadThreshold: Float = 0.018
+        var inputFormatDescription: String = "Hazır değil"
         var callbacks = Callbacks()
     }
 
@@ -148,6 +151,10 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
 
     public var isRunning: Bool {
         lock.withLock { $0.isRunning }
+    }
+
+    public var inputFormatDescription: String {
+        lock.withLock { $0.inputFormatDescription }
     }
 
     /// Triggered by KillSwitchTap when Right Option is held or released.
@@ -234,9 +241,10 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
 
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            let tapFormat: AVAudioFormat? = (hwFormat.sampleRate > 0 && hwFormat.channelCount > 0) ? hwFormat : nil
 
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
                 self?.handleAudioBuffer(buffer)
             }
 
@@ -248,8 +256,13 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
                 throw VoiceRecognizerError.audioEngineFailed(error.localizedDescription)
             }
 
+            let actualFormat = inputNode.outputFormat(forBus: 0)
+            let fmtDesc = "\(Int(actualFormat.sampleRate)) Hz • \(actualFormat.channelCount) kanal"
             self.audioEngine = engine
-            lock.withLock { $0.isRunning = true }
+            lock.withLock { state in
+                state.isRunning = true
+                state.inputFormatDescription = fmtDesc
+            }
 
             let timer = DispatchSource.makeTimerSource(queue: controlQueue)
             timer.schedule(deadline: .now() + 0.35, repeating: 0.35)
@@ -297,6 +310,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         let decision = lock.withLock { state -> (
             shouldFeedSpeech: Bool,
             shouldStartVADUtterance: Bool,
+            shouldEmitLevel: Bool,
             suppressionChanged: Bool?,
             callbacks: Callbacks
         ) in
@@ -326,14 +340,18 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             }
 
             let feed = activeByPTT || activeByToggle || (vadAllowed && (state.isCapturingSpeech || startVAD))
-            return (feed, startVAD, suppressionEvent, state.callbacks)
+            let emitLevel = (now - state.lastLevelEmitAt) >= 0.08
+            if emitLevel {
+                state.lastLevelEmitAt = now
+            }
+            return (feed, startVAD, emitLevel, suppressionEvent, state.callbacks)
         }
 
         if let suppressed = decision.suppressionChanged, let cb = decision.callbacks.onVADSuppressionChanged {
             emitQueue.async { cb(suppressed) }
         }
 
-        if let onLevel = decision.callbacks.onAudioLevel {
+        if decision.shouldEmitLevel, let onLevel = decision.callbacks.onAudioLevel {
             let level = rms
             let active = decision.shouldFeedSpeech
             emitQueue.async { onLevel(level, active) }
@@ -375,11 +393,28 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
 
         let localeID = lock.withLock { $0.locale.rawValue }
         let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: localeID))
-        guard let recognizer, recognizer.isAvailable else {
-            let endCB = lock.withLock { state -> (@Sendable () -> Void)? in
+        guard let recognizer else {
+            let (errCB, endCB) = lock.withLock { state -> ((@Sendable (String) -> Void)?, (@Sendable () -> Void)?) in
                 state.isToggleListening = false
                 state.isCapturingSpeech = false
-                return state.callbacks.onListeningEnded
+                return (state.callbacks.onError, state.callbacks.onListeningEnded)
+            }
+            if let errCB {
+                emitQueue.async { errCB("Konuşma tanıyıcı oluşturulamadı (\(localeID)).") }
+            }
+            if let endCB {
+                emitQueue.async { endCB() }
+            }
+            return
+        }
+        guard recognizer.isAvailable else {
+            let (errCB, endCB) = lock.withLock { state -> ((@Sendable (String) -> Void)?, (@Sendable () -> Void)?) in
+                state.isToggleListening = false
+                state.isCapturingSpeech = false
+                return (state.callbacks.onError, state.callbacks.onListeningEnded)
+            }
+            if let errCB {
+                emitQueue.async { errCB("macOS Konuşma Tanıma şu an kullanılamıyor — Sistem Ayarları → Klavye → Dikte'yi kontrol edin.") }
             }
             if let endCB {
                 emitQueue.async { endCB() }
@@ -388,20 +423,24 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         }
         self.speechRecognizer = recognizer
 
+        lock.withLock { $0.isIntentionallyStopping = true }
         recognitionTask?.cancel()
         recognitionTask = nil
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.taskHint = .dictation
+        request.addsPunctuation = true
+        // Do NOT force requiresOnDeviceRecognition = true because macOS often lacks the offline tr-TR pack
+        // and silently fails; leaving it false uses on-device automatically when downloaded and Apple's free service otherwise.
+        request.requiresOnDeviceRecognition = false
         self.recognitionRequest = request
         let requestBox = SendableBox(value: request)
         activeRequestLock.withLock { $0 = requestBox }
 
         let startedNow = ProcessInfo.processInfo.systemUptime
         lock.withLock { state in
+            state.isIntentionallyStopping = false
             state.isCapturingSpeech = true
             state.latestTranscript = ""
             state.utteranceStartedAt = startedNow
@@ -429,10 +468,19 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
                         self?.finishCurrentUtterance(commitTranscript: true)
                     }
                 }
-            } else if error != nil {
-                // Benign cancellation or silence end — commit any captured transcript cleanly.
+            } else if let error {
+                let nsErr = error as NSError
+                let (intentional, hasText, errCB) = self.lock.withLock { state -> (Bool, Bool, (@Sendable (String) -> Void)?) in
+                    (state.isIntentionallyStopping, !state.latestTranscript.isEmpty, state.callbacks.onError)
+                }
+                // Surface genuine recognition failures (ignore benign user-initiated cancellations).
+                let isCancelCode = (nsErr.code == 216 || nsErr.code == 301 || nsErr.code == 1110)
+                if !intentional && !isCancelCode && !hasText, let errCB {
+                    let msg = "Ses tanıma hatası (\(nsErr.code)): \(error.localizedDescription)"
+                    self.emitQueue.async { errCB(msg) }
+                }
                 self.controlQueue.async { [weak self] in
-                    self?.finishCurrentUtterance(commitTranscript: false)
+                    self?.finishCurrentUtterance(commitTranscript: hasText)
                 }
             }
         }
@@ -476,6 +524,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
     }
 
     private func finishCurrentUtterance(commitTranscript: Bool) {
+        lock.withLock { $0.isIntentionallyStopping = true }
         activeRequestLock.withLock { $0 = nil }
         recognitionRequest?.endAudio()
         recognitionRequest = nil
@@ -499,14 +548,27 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
     }
 
     private func computeNormalizedRMS(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return 0 }
+
         var sumSquares: Float = 0
-        for i in 0..<frameCount {
-            let s = channelData[i]
-            sumSquares += s * s
+        if let floatData = buffer.floatChannelData?[0] {
+            for i in 0..<frameCount {
+                let s = floatData[i]
+                sumSquares += s * s
+            }
+        } else if let int16Data = buffer.int16ChannelData?[0] {
+            let norm: Float = 1.0 / 32768.0
+            for i in 0..<frameCount {
+                let s = Float(int16Data[i]) * norm
+                sumSquares += s * s
+            }
+        } else {
+            return 0
         }
-        return min(1.0, sqrt(sumSquares / Float(frameCount)) * 3.5)
+
+        let rms = sqrt(sumSquares / Float(frameCount))
+        // Sensitive conversational gain so MacBook internal mics show clear visual movement.
+        return min(1.0, rms * 8.0)
     }
 }

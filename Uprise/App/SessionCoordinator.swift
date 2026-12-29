@@ -108,11 +108,18 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    /// When true, spoken speech is transcribed and displayed on HUD & MenuBar WITHOUT dispatching to Antigravity (easy mic/accuracy test).
+    @Published public var voiceTestOnlyMode: Bool = false
+
     @Published public private(set) var isTaskRunning: Bool = false
     @Published public private(set) var isScreenWatching: Bool = false
     @Published public private(set) var watchedFrameCount: Int = 0
     @Published public private(set) var lastScreenSummary: String = "İzleme başlatılmadı"
     @Published public private(set) var isMicRunning: Bool = false
+    @Published public private(set) var liveMicLevel: Float = 0.0
+    @Published public private(set) var micDiagnosticStatus: String = "Mikrofon bekleniyor"
+    @Published public private(set) var lastRecognizedTranscript: String = ""
+    @Published public private(set) var recentTranscripts: [String] = []
     @Published public private(set) var isToggleMicListening: Bool = false
     @Published public private(set) var isVADSuppressedByMedia: Bool = false
     @Published public private(set) var isDynaMacConnected: Bool = false
@@ -365,8 +372,21 @@ public final class SessionCoordinator: ObservableObject {
                         guard let self else { return }
                         self.liveVoiceTranscript = ""
                         self.isToggleMicListening = false
+                        self.liveMicLevel = 0
+                        self.lastRecognizedTranscript = transcript
+                        self.recentTranscripts.insert(transcript, at: 0)
+                        if self.recentTranscripts.count > 6 {
+                            self.recentTranscripts.removeLast()
+                        }
+                        self.micDiagnosticStatus = "Algılandı: \"\(transcript)\""
                         self.pushHUDTelemetry()
-                        self.submitTextCommand(transcript)
+
+                        if self.voiceTestOnlyMode {
+                            self.hudBridge.publish(.shortStatus("🗣️ Algılanan: \"\(transcript)\""))
+                        } else {
+                            self.hudBridge.publish(.shortStatus("🗣️ \"\(transcript)\" → gönderiliyor..."))
+                            self.submitTextCommand(transcript)
+                        }
                     }
                 },
                 onListeningEnded: { [weak self] in
@@ -374,6 +394,7 @@ public final class SessionCoordinator: ObservableObject {
                         guard let self else { return }
                         self.liveVoiceTranscript = ""
                         self.isToggleMicListening = false
+                        self.liveMicLevel = 0
                         self.pushHUDTelemetry()
                         if !self.isTaskRunning {
                             self.hudBridge.publish(.idle)
@@ -381,10 +402,12 @@ public final class SessionCoordinator: ObservableObject {
                     }
                 },
                 onAudioLevel: { [weak self] level, active in
-                    guard active else { return }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.hudBridge.publish(.listening(level: level))
+                        self.liveMicLevel = level
+                        if active {
+                            self.hudBridge.publish(.listening(level: level))
+                        }
                     }
                 },
                 onVADSuppressionChanged: { [weak self] suppressed in
@@ -397,6 +420,8 @@ public final class SessionCoordinator: ObservableObject {
                         guard let self else { return }
                         self.liveVoiceTranscript = ""
                         self.isToggleMicListening = false
+                        self.liveMicLevel = 0
+                        self.micDiagnosticStatus = errMsg
                         self.pushHUDTelemetry()
                         self.hudBridge.publish(.shortStatus(errMsg))
                     }
@@ -556,28 +581,39 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func toggleVoiceFromHUD() {
-        // Trigger single-shot voice capture without permanently overriding the user's preferred VoiceInputMode!
-        if !isMicRunning {
-            reconfigureVoicePipeline()
-        }
-        guard isMicRunning else {
-            hudBridge.publish(.shortStatus("Mikrofon veya Konuşma Tanıma izni gerekli"))
-            return
-        }
-        if aiBackendMode == .geminiLiveAPI {
-            isToggleMicListening = micStreamer.toggleListening()
-        } else {
-            isToggleMicListening = voiceRecognizer.toggleListening()
-        }
-        if isToggleMicListening {
-            liveVoiceTranscript = ""
-            pushHUDTelemetry()
-            hudBridge.publish(.listening(level: 0.15))
-        } else {
-            liveVoiceTranscript = ""
-            pushHUDTelemetry()
-            if !isTaskRunning {
-                hudBridge.publish(.idle)
+        Task { @MainActor in
+            // Refresh live TCC status right away in case user just granted Microphone / Speech permission!
+            let perms = await permissionManager.refreshPermissions()
+            if !perms.microphone {
+                await permissionManager.requestMicrophonePermission()
+                return
+            }
+            if aiBackendMode != .geminiLiveAPI && !perms.speechRecognition {
+                await permissionManager.requestSpeechRecognitionPermission()
+                return
+            }
+            if !isMicRunning {
+                reconfigureVoicePipeline()
+            }
+            guard isMicRunning else {
+                hudBridge.publish(.shortStatus(micDiagnosticStatus))
+                return
+            }
+            if aiBackendMode == .geminiLiveAPI {
+                isToggleMicListening = micStreamer.toggleListening()
+            } else {
+                isToggleMicListening = voiceRecognizer.toggleListening()
+            }
+            if isToggleMicListening {
+                liveVoiceTranscript = ""
+                pushHUDTelemetry()
+                hudBridge.publish(.listening(level: 0.12))
+            } else {
+                liveVoiceTranscript = ""
+                pushHUDTelemetry()
+                if !isTaskRunning {
+                    hudBridge.publish(.idle)
+                }
             }
         }
     }
@@ -932,15 +968,19 @@ public final class SessionCoordinator: ObservableObject {
             do {
                 try micStreamer.start()
                 isMicRunning = true
+                micDiagnosticStatus = "16 kHz PCM mikrofon hazır"
             } catch {
                 isMicRunning = false
+                micDiagnosticStatus = "Mikrofon hatası: \(error.localizedDescription)"
             }
         } else {
             do {
                 try voiceRecognizer.start()
                 isMicRunning = true
+                micDiagnosticStatus = "Mikrofon hazır (\(voiceRecognizer.inputFormatDescription))"
             } catch {
                 isMicRunning = false
+                micDiagnosticStatus = "Mikrofon hatası: \(error.localizedDescription)"
             }
         }
     }
