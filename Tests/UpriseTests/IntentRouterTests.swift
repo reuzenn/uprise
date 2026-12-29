@@ -3,6 +3,8 @@ import Foundation
 import Testing
 #if canImport(CoreControl)
 @testable import AgentCore
+@testable import CoreCapture
+@testable import CoreControl
 @testable import Presentation
 #else
 @testable import Uprise
@@ -131,5 +133,47 @@ struct IntentRouterTests {
         #expect(bytesRead > 0)
         let payload = String(decoding: buffer.prefix(max(0, bytesRead)), as: UTF8.self)
         #expect(payload.contains("com.uprise.app"))
+    }
+
+    @Test("QuickReflexRouter matches unambiguous instant OS actions and leaves GUI/multi-step prompts to AI")
+    func quickReflexRouterClassification() {
+        let reflex = QuickReflexRouter()
+        #expect(reflex.match("Safari'yi aç") == .openApp("Safari"))
+        #expect(reflex.match("Etkinlik monitörünü açar mısın") == .openApp("com.apple.ActivityMonitor"))
+        #expect(reflex.match("Safari'yi kapat") == .quitApp("Safari"))
+        #expect(reflex.match("Sağ masaüstüne geç") == .switchDesktop(direction: "right", count: 1))
+        #expect(reflex.match("Sola geç") == .switchDesktop(direction: "left", count: 1))
+        #expect(reflex.match("YouTube Music aç") == .openURL(url: "https://music.youtube.com", browser: "Safari"))
+        #expect(reflex.match("Teşekkürler kendini kapat") == .quitUpriseSelf)
+
+        // Complex / GUI / typing / mouse prompts MUST NOT be intercepted — they go to Antigravity Pro AI!
+        #expect(reflex.match("Sağ alttaki sohbet kutusuna merhaba yaz") == nil)
+        #expect(reflex.match("iPhone yansıtma uygulamasını mouse ile aç") == nil)
+        #expect(reflex.match("Safari'yi aç ve YouTube Music'ten şarkı aç") == nil)
+        #expect(reflex.match("Dosyayı sil") == nil)
+    }
+
+    @Test("LiveVisionSnapshot finds exact, prefix, and Turkish case-insensitive live UI targets")
+    func liveVisionSnapshotMatching() {
+        let snap = LiveVisionSnapshot(
+            displayID: 1,
+            elements: [
+                LiveVisionElement(
+                    text: "Ask anything, @ to mention, / for actions",
+                    center: NormalizedPoint(x: 871, y: 834),
+                    box: NormalizedRect(x: 790, y: 820, width: 162, height: 28)
+                ),
+                LiveVisionElement(
+                    text: "Ayarlar",
+                    center: NormalizedPoint(x: 120, y: 45),
+                    box: NormalizedRect(x: 90, y: 35, width: 60, height: 20)
+                )
+            ]
+        )
+        let match1 = snap.bestMatch(for: "ask anything")
+        #expect(match1?.center.x == 871)
+        #expect(match1?.center.y == 834)
+        #expect(snap.bestMatch(for: "ayarlar")?.text == "Ayarlar")
+        #expect(snap.formattedContextSummary().contains("Ask anything"))
     }
 }

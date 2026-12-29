@@ -421,6 +421,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         workspaceDirectory: String? = nil,
         screenshotPath: String? = nil,
         accessibilitySummary: String? = nil,
+        liveVisionMap: String? = nil,
         onInitialized: (@Sendable (String?) -> Void)? = nil,
         onStatusUpdate: (@Sendable (String) -> Void)? = nil,
         onTextDelta: @escaping @Sendable (String) -> Void
@@ -442,6 +443,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                 userPrompt: prompt,
                 screenshotPath: screenshotPath,
                 accessibilitySummary: accessibilitySummary,
+                liveVisionMap: liveVisionMap,
                 includeInlineMCPSchemas: includeSchemas
             )
             return Self.encodeStreamUserMessage(text)
@@ -636,35 +638,40 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         }
     }
 
-    /// Composes a token-efficient context block; on Turn 1 of a persistent worker session, embeds exact
-    /// inline `uprise` MCP schemas so the model skips slow `read_file(*.json)` round-trips completely!
+    /// Composes a token-efficient context block carrying the continuously updated Apple Vision live screen map;
+    /// on Turn 1 of a persistent worker session, embeds exact inline `uprise` MCP schemas so the model skips
+    /// both `read_file(*.json)` AND `read_file(latest_screen.jpg)` round-trips!
     public static func composeContextPrompt(
         userPrompt: String,
         screenshotPath: String?,
         accessibilitySummary: String?,
+        liveVisionMap: String? = nil,
         includeInlineMCPSchemas: Bool
     ) -> String {
         var contextHints: [String] = []
-        if let shot = screenshotPath, !shot.isEmpty {
-            contextHints.append("Ekran (kenarlarda 0..1000 cetveli var): \(shot)")
-        }
         if let ax = accessibilitySummary, !ax.isEmpty {
-            contextHints.append("Aktif ortam:\n\(ax.prefix(750))")
+            contextHints.append("Aktif ortam:\n\(ax.prefix(650))")
+        }
+        if let vision = liveVisionMap, !vision.isEmpty {
+            contextHints.append(vision)
+        }
+        if let shot = screenshotPath, !shot.isEmpty {
+            contextHints.append("Görsel yedek (sadece metinsiz ikon/3D lazımsa oku): \(shot)")
         }
 
         var rules = """
-        [HIZ & HASSASİYET]
-        - TÜM (x,y) koordinatları 0..1000 normalize uzaydadır (piksel boyutu DEĞİL!). Ekran görüntüsünün 4 kenarındaki 100..900 cetvelinden TAM noktayı oku.
-        - Çoklu adımları TEK `uprise_run_actions` çağrısında birleştir (`capture_after:false`). Arka plandaki/odaksız penceredeki metin kutusuna yazacaksan önce odaklamak için aynı (x,y)'ye 150ms arayla 2 kez `click` + `type_text(press_enter:true)` ver.
-        - Aksiyon tamamlandığında ekstra ekran görüntüsü veya `read_file` ÇAĞIRMA; 1 kısa Türkçe cümleyle hemen bitir.
+        [CANLI HIZ & HASSASİYET]
+        - `Canlı Ekran Öğeleri` Apple Vision tarafından canlı güncellendi; hedef düğme/kutu listede varsa `read_file(latest_screen.jpg)` veya `uprise_capture_screen` ÇAĞIRMA! Doğrudan ilk turda `uprise_run_actions` (`click` veya `click_text`) ile tıkla.
+        - TÜM (x,y) koordinatları 0..1000 normalize uzaydadır (piksel değil!). Arka plandaki/odaksız penceredeki metin kutusuna yazacaksan aynı (x,y)'ye 150ms arayla 2 kez `click` + `type_text(press_enter:true)` ver (`capture_after:false`).
+        - İş bittiğinde ekranı tekrar okumadan hemen 1 kısa Türkçe cümleyle bitir.
         """
 
         if includeInlineMCPSchemas {
             rules += """
 
             [Uprise MCP Şemaları — *.json okuma, doğrudan `call_mcp_tool(ServerName="uprise")` çağır]
-            - uprise_run_actions: {"actions_json":"[{\\"action\\":\\"click\\",\\"x\\":880,\\"y\\":835},{\\"action\\":\\"wait\\",\\"ms\\":150},{\\"action\\":\\"type_text\\",\\"text\\":\\"...\\",\\"press_enter\\":true}]","capture_after":false}
-              (action türleri: open_app{name}, open_url{url,browser?}, click{x,y,button?,click_count?}, type_text{text,press_enter?}, press_shortcut{key,modifiers?}, switch_desktop{direction,count?}, wait{ms})
+            - uprise_run_actions: {"actions_json":"[{\\"action\\":\\"click\\",\\"x\\":871,\\"y\\":834},{\\"action\\":\\"wait\\",\\"ms\\":150},{\\"action\\":\\"type_text\\",\\"text\\":\\"...\\",\\"press_enter\\":true}]","capture_after":false}
+              (action türleri: open_app{name}, open_url{url,browser?}, click{x,y,button?,click_count?}, click_text{text,button?,click_count?}, type_text{text,press_enter?}, press_shortcut{key,modifiers?}, switch_desktop{direction,count?}, wait{ms})
             - uprise_click: {"x":0..1000,"y":0..1000,"button":"left","click_count":1,"capture_after":false}
             - uprise_type_text: {"text":"...","press_enter":true,"capture_after":false}
             - uprise_press_shortcut: {"key":"q","modifiers":"cmd","capture_after":false}
@@ -675,7 +682,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
             """
         }
 
-        let contextSection = contextHints.isEmpty ? "" : "\n\n[Uprise Bağlam]\n\(contextHints.joined(separator: "\n"))"
+        let contextSection = contextHints.isEmpty ? "" : "\n\n[Uprise Canlı Bağlam]\n\(contextHints.joined(separator: "\n"))"
         return "\(userPrompt)\(contextSection)\n\n\(rules)"
     }
 

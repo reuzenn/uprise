@@ -179,9 +179,9 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         ),
         ToolDeclaration(
             name: "uprise_run_actions",
-            description: "Birden fazla ardışık aksiyonu (open_app, open_url, click, type_text, press_shortcut, switch_desktop, wait) TEK araç çağrısında çalıştırır. TÜM x,y koordinatları 0..1000 normalize uzaydadır!",
+            description: "Birden fazla ardışık aksiyonu (open_app, open_url, click, click_text, type_text, press_shortcut, switch_desktop, wait) TEK araç çağrısında çalıştırır. TÜM x,y koordinatları 0..1000 normalize uzaydadır!",
             properties: [
-                "actions_json": .init(type: "string", description: "JSON dizisi (x,y: 0..1000), örn: [{\"action\":\"click\",\"x\":880,\"y\":835},{\"action\":\"wait\",\"ms\":200},{\"action\":\"type_text\",\"text\":\"Merhaba\",\"press_enter\":true}]"),
+                "actions_json": .init(type: "string", description: "JSON dizisi (x,y: 0..1000), örn: [{\"action\":\"click_text\",\"text\":\"Ask anything\"},{\"action\":\"wait\",\"ms\":150},{\"action\":\"type_text\",\"text\":\"Merhaba\",\"press_enter\":true}]"),
                 "capture_after": .init(type: "boolean", description: "Varsayılan false (hız için!). Yalnızca sonrasında ekranı tekrar görmeniz gerekiyorsa true verin.")
             ],
             required: ["actions_json"]
@@ -727,6 +727,37 @@ public final class AntigravityMCPServer: @unchecked Sendable {
     }
 
     private func executeBatchAction(action: String, args: [String: Any]) async -> (ok: Bool, message: String) {
+        if action == "click_text" || action == "uprise_click_text" {
+            let query = (args["text"] as? String) ?? (args["query"] as? String) ?? ""
+            guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (false, "click_text için boş metin verildi.")
+            }
+            var snapshot = screenStreamer.liveVisionIndexer.latestSnapshot
+            let isStale = snapshot.map { Date().timeIntervalSince($0.capturedAt) > 2.5 } ?? true
+            if isStale, let fullImg = screenStreamer.latestFullResolutionImage {
+                snapshot = screenStreamer.liveVisionIndexer.indexNow(fullImg, displayID: CGMainDisplayID())
+            } else if snapshot == nil {
+                if let (rawImg, dID) = try? await screenStreamer.captureFullResolutionImage() {
+                    snapshot = screenStreamer.liveVisionIndexer.indexNow(rawImg, displayID: dID)
+                }
+            }
+            guard let matched = snapshot?.bestMatch(for: query) else {
+                return (false, "Canlı ekranda '\(query)' metni bulunamadı.")
+            }
+            var clickArgs: [String: Any] = [
+                "x": matched.center.x,
+                "y": matched.center.y,
+                "target_label": matched.text,
+                "capture_after": false
+            ]
+            if let btn = args["button"] { clickArgs["button"] = btn }
+            if let cnt = args["click_count"] { clickArgs["click_count"] = cnt }
+            let res = await executeExposedTool(name: "uprise_click", arguments: clickArgs)
+            let isErr = (res["isError"] as? Bool) ?? false
+            let text = ((res["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "Tıklandı"
+            return (!isErr, "'\(matched.text)' -> \(text)")
+        }
+
         let mappedTool: String
         switch action {
         case "open_app", "uprise_open_app": mappedTool = "uprise_open_app"

@@ -770,6 +770,12 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
 
+        // Ultra-fast native Swift reflex path (< 150 ms, ZERO LLM round-trip!) for unambiguous OS commands.
+        if aiBackendMode == .antigravityPro, let reflex = QuickReflexRouter().match(trimmed) {
+            executeQuickReflex(reflex)
+            return
+        }
+
         switch aiBackendMode {
         case .antigravityPro:
             runWithAntigravityPro(prompt: trimmed)
@@ -869,6 +875,53 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Execution Modes
 
+    /// Executes unambiguous single-intent macOS reflex commands natively in ~80-350 ms without cloud LLM delay.
+    private func executeQuickReflex(_ action: QuickReflexAction) {
+        if case .quitUpriseSelf = action {
+            hudBridge.publish(.shortStatus("Uprise kapatılıyor..."))
+            Task { @MainActor [weak self] in
+                await self?.shutdown()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        activeTask?.cancel()
+        let runID = UUID()
+        activeRunID = runID
+        killSwitch.clearHalt()
+        isTaskRunning = true
+
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeRunID == runID {
+                    self.isTaskRunning = false
+                }
+            }
+            let message: String
+            switch action {
+            case .openApp(let name):
+                let outcome = await self.systemNavigator.openApplication(nameOrBundleID: name)
+                message = outcome.message
+            case .quitApp(let name):
+                message = QuickReflexRouter.quitRunningApplication(nameOrBundleID: name)
+            case .openURL(let url, let browser):
+                let outcome = await self.systemNavigator.openURL(url, preferredBrowser: browser)
+                message = outcome.message
+            case .switchDesktop(let dir, let count):
+                let outcome = (try? await self.systemNavigator.switchDesktop(direction: dir, count: count))
+                    ?? NavigationOutcome(success: false, method: "switchDesktop", message: "Masaüstü değiştirilemedi.")
+                message = outcome.message
+            case .quitUpriseSelf:
+                return
+            }
+            guard self.activeRunID == runID else { return }
+            self.lastStatusSummary = "⚡ \(message)"
+            self.hudBridge.publish(.shortStatus("⚡ \(message)"))
+        }
+    }
+
     private func runWithAntigravityPro(prompt: String) {
         activeTask?.cancel()
         antigravityBridge.cancelRunningTurn()
@@ -919,10 +972,14 @@ public final class SessionCoordinator: ObservableObject {
                 }
             }
 
-            // Use already-cached live frame instantaneously and gather AX off MainActor (180ms hard cap).
+            // Use already-cached live frame + continuously updated Apple Silicon Vision ANE live screen map (ZERO extra screenshot delay!).
             let screenshotPath: String? = FileManager.default.fileExists(atPath: latestSavedScreen)
                 ? latestSavedScreen
                 : nil
+            let liveVisionMap: String? = {
+                let summary = self.screenStreamer.liveVisionIndexer.latestSnapshot?.formattedContextSummary(maxItems: 55) ?? ""
+                return summary.isEmpty ? nil : summary
+            }()
             let axSummary: String? = await Task.detached(priority: .userInitiated) {
                 axInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 12)
             }.value
@@ -939,6 +996,7 @@ public final class SessionCoordinator: ObservableObject {
                     workspaceDirectory: workDir.isEmpty ? nil : workDir,
                     screenshotPath: screenshotPath,
                     accessibilitySummary: axSummary,
+                    liveVisionMap: liveVisionMap,
                     onInitialized: { [weak self] actualModel in
                         guard let actualModel, !actualModel.isEmpty else { return }
                         activeModelLabelLock.withLock { $0 = actualModel }

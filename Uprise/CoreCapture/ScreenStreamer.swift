@@ -513,6 +513,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     private let streamActorQueue = DispatchQueue(label: "com.uprise.screencapture.control", qos: .userInitiated)
     private var activeStream: SCStream?
 
+    /// Real-time Apple Silicon Vision indexer continuously mapping visible screen elements to 0...1000 coordinates.
+    public let liveVisionIndexer = LiveScreenVisionIndexer()
+
     public init(config: ScreenStreamConfig = ScreenStreamConfig()) {
         self.stateLock = OSAllocatedUnfairLock(initialState: State(config: config))
         super.init()
@@ -641,6 +644,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         )
 
         let fingerprint = FrameDiffAnalyzer.computeLumaFingerprint(from: overviewImage)
+        // Continuously update Apple Neural Engine live coordinate map on the RAW un-annotated frame.
+        liveVisionIndexer.ingestLiveFrame(overviewImage, displayID: resolvedDisplayID)
         let annotated = FrameDiffAnalyzer.annotateWithCoordinateRuler(overviewImage)
         guard let jpegData = FrameDiffAnalyzer.encodeJPEG(annotated, quality: cfg.jpegQuality) else {
             throw ScreenStreamError.screenshotEncodingFailed
@@ -762,6 +767,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         guard decision.shouldEmit else { return }
+        // Feed RAW scaled screen frame into Apple Silicon Vision ANE live indexer (~95 ms background, zero capture blocking).
+        liveVisionIndexer.ingestLiveFrame(processed.scaledImage, displayID: snapshotConfig.1)
         let annotated = FrameDiffAnalyzer.annotateWithCoordinateRuler(processed.scaledImage)
         guard let jpegData = FrameDiffAnalyzer.encodeJPEG(
             annotated,

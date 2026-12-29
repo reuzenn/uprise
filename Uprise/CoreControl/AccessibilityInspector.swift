@@ -181,11 +181,6 @@ public final class AccessibilityInspector: Sendable {
         let displays = mapper.activeDisplays()
         let appElement = AXUIElementCreateApplication(pid)
 
-        // Enable accessibility tree for Electron/Chromium apps (Antigravity, VS Code, Chrome, Slack, Discord).
-        if AXIsProcessTrusted() {
-            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        }
-
         let focusedWindow = copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
             ?? copyElementAttribute(appElement, attribute: kAXMainWindowAttribute as CFString)
 
