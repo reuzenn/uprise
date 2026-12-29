@@ -105,16 +105,21 @@ public final class PermissionManager: ObservableObject {
     }
 
     /// Requests native on-device Apple Speech Recognition permission via Speech.framework.
+    /// Uses a `nonisolated` helper so Swift 6 never injects a `@MainActor` queue assertion on Speech.framework's background XPC callback.
     public func requestSpeechRecognitionPermission() async {
-        let authStatus = await withCheckedContinuation { (cont: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
-            SFSpeechRecognizer.requestAuthorization { result in
-                cont.resume(returning: result)
-            }
-        }
+        let authStatus = await Self.requestSpeechAuthorizationNonisolated()
         if authStatus != .authorized {
             openSpeechRecognitionSettings()
         }
         _ = await refreshPermissions()
+    }
+
+    private nonisolated static func requestSpeechAuthorizationNonisolated() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
     }
 
     public func openScreenRecordingSettings() {

@@ -583,14 +583,16 @@ public final class SessionCoordinator: ObservableObject {
     private func toggleVoiceFromHUD() {
         Task { @MainActor in
             // Refresh live TCC status right away in case user just granted Microphone / Speech permission!
-            let perms = await permissionManager.refreshPermissions()
+            var perms = await permissionManager.refreshPermissions()
             if !perms.microphone {
                 await permissionManager.requestMicrophonePermission()
-                return
+                perms = permissionManager.status
+                guard perms.microphone else { return }
             }
             if aiBackendMode != .geminiLiveAPI && !perms.speechRecognition {
                 await permissionManager.requestSpeechRecognitionPermission()
-                return
+                perms = permissionManager.status
+                guard perms.speechRecognition else { return }
             }
             if !isMicRunning {
                 reconfigureVoicePipeline()

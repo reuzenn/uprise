@@ -125,7 +125,8 @@ public struct CoordinateMapper: Sendable {
     }
 
     private static func detectNotchInset(for displayID: CGDirectDisplayID) -> (topInset: CGFloat, hasNotch: Bool) {
-        // Safe synchronous lookup without touching NSScreen.frame for coordinate math.
+        // NSScreen.screens / safeAreaInsets must only be accessed on the main thread.
+        guard Thread.isMainThread else { return (0, false) }
         let screenNumberKey = NSDeviceDescriptionKey("NSScreenNumber")
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[screenNumberKey] as? NSNumber,
