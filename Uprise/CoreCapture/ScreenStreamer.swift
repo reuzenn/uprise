@@ -1,6 +1,7 @@
 import Accelerate
 import CoreGraphics
 import CoreMedia
+import CoreText
 import CoreVideo
 import Foundation
 import ImageIO
@@ -266,6 +267,121 @@ public enum FrameDiffAnalyzer {
         }
     }
 
+    /// Draws an ultra-clean, non-obstructive 0...1000 normalized coordinate ruler & hairline guide grid
+    /// onto a copy of `cgImage` so vision models click exact coordinates on the first try.
+    /// Raw full-resolution images and luma fingerprints remain completely untouched.
+    public static func annotateWithCoordinateRuler(_ cgImage: CGImage) -> CGImage {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width >= 320, height >= 200 else { return cgImage }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return cgImage
+        }
+
+        // Draw base image (CGContext origin is bottom-left; normalized y=0 is top-left).
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Flip context to top-left origin so (x, y) matches normalized 0...1000 directly!
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+
+        // 1. Subtle 100-unit hairline guide lines (barely visible, never obscures text/icons).
+        ctx.setStrokeColor(CGColor(red: 0.0, green: 0.85, blue: 1.0, alpha: 0.18))
+        ctx.setLineWidth(1.0)
+        for step in stride(from: 100, through: 900, by: 100) {
+            let x = (CGFloat(step) / 1000.0) * CGFloat(width)
+            let y = (CGFloat(step) / 1000.0) * CGFloat(height)
+            ctx.move(to: CGPoint(x: x, y: 0))
+            ctx.addLine(to: CGPoint(x: x, y: CGFloat(height)))
+            ctx.move(to: CGPoint(x: 0, y: y))
+            ctx.addLine(to: CGPoint(x: CGFloat(width), y: y))
+        }
+        ctx.strokePath()
+
+        // 2. Tiny 50-unit edge tick marks along top and left borders.
+        ctx.setStrokeColor(CGColor(red: 0.0, green: 0.90, blue: 1.0, alpha: 0.55))
+        ctx.setLineWidth(1.0)
+        for step in stride(from: 50, through: 950, by: 50) {
+            let x = (CGFloat(step) / 1000.0) * CGFloat(width)
+            let y = (CGFloat(step) / 1000.0) * CGFloat(height)
+            let tickLen: CGFloat = (step % 100 == 0) ? 8.0 : 4.0
+            ctx.move(to: CGPoint(x: x, y: 0))
+            ctx.addLine(to: CGPoint(x: x, y: tickLen))
+            ctx.move(to: CGPoint(x: 0, y: y))
+            ctx.addLine(to: CGPoint(x: tickLen, y: y))
+        }
+        ctx.strokePath()
+
+        // 3. Crisp compact 100..900 numeric pill badges along all 4 edges using pure thread-safe CoreText
+        // (100% safe on background capture queues and headless `--mcp-stdio` without NSApplication).
+        let fontSize = max(10.0, CGFloat(width) * 0.0085)
+        let ctFont = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let textColor = CGColor(red: 0.45, green: 0.96, blue: 1.0, alpha: 0.96)
+        let pillBg = CGColor(red: 0.05, green: 0.07, blue: 0.10, alpha: 0.74)
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: ctFont,
+            kCTForegroundColorAttributeName: textColor
+        ]
+
+        // Restore unflipped CGContext (bottom-left origin) for crisp upright CoreText glyph rendering.
+        ctx.restoreGState()
+
+        func drawBadge(_ text: String, topLeftCenter pt: CGPoint) {
+            guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else {
+                return
+            }
+            let line = CTLineCreateWithAttributedString(attrStr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let textW = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let textH = ascent + descent
+
+            let padX: CGFloat = 3.0
+            let padY: CGFloat = 1.5
+            let boxW = textW + padX * 2
+            let boxH = textH + padY * 2
+
+            // Convert top-left Y into CGContext bottom-left Y.
+            let cgCenterY = CGFloat(height) - pt.y
+            let boxX = max(1, min(CGFloat(width) - boxW - 1, pt.x - boxW * 0.5))
+            let boxY = max(1, min(CGFloat(height) - boxH - 1, cgCenterY - boxH * 0.5))
+            let box = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
+
+            ctx.setFillColor(pillBg)
+            ctx.fill(box)
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: box.minX + padX, y: box.minY + padY + descent)
+            CTLineDraw(line, ctx)
+        }
+
+        for step in stride(from: 100, through: 900, by: 100) {
+            let label = "\(step)"
+            let x = (CGFloat(step) / 1000.0) * CGFloat(width)
+            let y = (CGFloat(step) / 1000.0) * CGFloat(height)
+            // Top & bottom X ruler labels
+            drawBadge(label, topLeftCenter: CGPoint(x: x, y: 10))
+            drawBadge(label, topLeftCenter: CGPoint(x: x, y: CGFloat(height) - 10))
+            // Left & right Y ruler labels
+            drawBadge(label, topLeftCenter: CGPoint(x: 15, y: y))
+            drawBadge(label, topLeftCenter: CGPoint(x: CGFloat(width) - 15, y: y))
+        }
+
+        return ctx.makeImage() ?? cgImage
+    }
+
     /// Encodes a CGImage to JPEG Data using ImageIO.
     public static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
         let data = NSMutableData()
@@ -525,7 +641,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         )
 
         let fingerprint = FrameDiffAnalyzer.computeLumaFingerprint(from: overviewImage)
-        guard let jpegData = FrameDiffAnalyzer.encodeJPEG(overviewImage, quality: cfg.jpegQuality) else {
+        let annotated = FrameDiffAnalyzer.annotateWithCoordinateRuler(overviewImage)
+        guard let jpegData = FrameDiffAnalyzer.encodeJPEG(annotated, quality: cfg.jpegQuality) else {
             throw ScreenStreamError.screenshotEncodingFailed
         }
 
@@ -645,8 +762,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         guard decision.shouldEmit else { return }
+        let annotated = FrameDiffAnalyzer.annotateWithCoordinateRuler(processed.scaledImage)
         guard let jpegData = FrameDiffAnalyzer.encodeJPEG(
-            processed.scaledImage,
+            annotated,
             quality: snapshotConfig.0.jpegQuality
         ) else {
             return

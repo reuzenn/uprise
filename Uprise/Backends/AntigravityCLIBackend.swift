@@ -163,6 +163,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         let stderrPipe: Pipe
         var buffer = Data()
         var isInitialized: Bool = false
+        var sentSchemaPreamble: Bool = false
         var actualModel: String?
         var conversationID: String?
         var activeTurn: ActiveTurn?
@@ -428,29 +429,6 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
             throw AntigravityBridgeError.cliNotFound
         }
 
-        // Compose compact, token-light context prompt for fast Time-To-First-Token.
-        var fullPrompt = prompt
-        var contextHints: [String] = []
-        if let shot = screenshotPath, !shot.isEmpty {
-            contextHints.append("Ekran: \(shot)")
-        }
-        if let ax = accessibilitySummary, !ax.isEmpty {
-            contextHints.append("Aktif pencere:\n\(ax.prefix(500))")
-        }
-        if !contextHints.isEmpty {
-            fullPrompt = """
-            \(prompt)
-
-            [Uprise Bağlam]
-            \(contextHints.joined(separator: "\n"))
-            (Kısa Türkçe yanıt ver. Hız için çoklu GUI adımlarını tek çağrıda `uprise_run_actions` ile birleştir, web siteleri için `uprise_open_url`, işlem sonrası ekran görmek için `capture_after:true` kullan.)
-            """
-        }
-
-        guard let payloadData = Self.encodeStreamUserMessage(fullPrompt) else {
-            throw AntigravityBridgeError.launchFailed("Mesaj JSON olarak kodlanamadı.")
-        }
-
         let preferredModel = lock.withLock { $0.preferredModel }
         let selectedModel = overrideModel ?? preferredModel
         let targetKey = WorkerKey(
@@ -458,6 +436,16 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
             profile: profile,
             workspaceDirectory: workspaceDirectory ?? ""
         )
+
+        func buildWirePayload(includeSchemas: Bool) -> Data? {
+            let text = Self.composeContextPrompt(
+                userPrompt: prompt,
+                screenshotPath: screenshotPath,
+                accessibilitySummary: accessibilitySummary,
+                includeInlineMCPSchemas: includeSchemas
+            )
+            return Self.encodeStreamUserMessage(text)
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
             let turn = ActiveTurn(
@@ -472,21 +460,24 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                 reusable: PersistentWorker?,
                 toKill: PersistentWorker?,
                 cancelledTurn: ActiveTurn?,
-                alreadyInitModel: String?
+                alreadyInitModel: String?,
+                needsSchemas: Bool
             ) in
                 if let current = state.worker {
                     if current.key == targetKey && current.process.isRunning && current.activeTurn == nil {
                         current.activeTurn = turn
-                        return (current, nil, nil, current.isInitialized ? current.actualModel : nil)
+                        let needs = !current.sentSchemaPreamble
+                        current.sentSchemaPreamble = true
+                        return (current, nil, nil, current.isInitialized ? current.actualModel : nil, needs)
                     }
                     // Either config changed, process died, or a previous turn is still active -> replace cleanly.
                     let oldTurn = current.activeTurn
                     current.activeTurn = nil
                     state.worker = nil
                     state.cancelledPIDs.insert(current.process.processIdentifier)
-                    return (nil, current, oldTurn, nil)
+                    return (nil, current, oldTurn, nil, true)
                 }
-                return (nil, nil, nil, nil)
+                return (nil, nil, nil, nil, true)
             }
 
             if let oldCont = prep.cancelledTurn?.continuation {
@@ -502,24 +493,29 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                 if let knownModel = prep.alreadyInitModel {
                     onInitialized?(knownModel)
                 }
-                do {
-                    try warmWorker.stdinPipe.fileHandleForWriting.write(contentsOf: payloadData)
-                    return
-                } catch {
-                    // Pipe broke just before write — tear down and fall through to spawn a clean worker.
-                    lock.withLock { state in
-                        if state.worker === warmWorker {
-                            warmWorker.activeTurn = nil
-                            state.worker = nil
+                if let payloadData = buildWirePayload(includeSchemas: prep.needsSchemas) {
+                    do {
+                        try warmWorker.stdinPipe.fileHandleForWriting.write(contentsOf: payloadData)
+                        return
+                    } catch {
+                        // Pipe broke just before write — tear down and fall through to spawn a clean worker.
+                        lock.withLock { state in
+                            if state.worker === warmWorker {
+                                warmWorker.activeTurn = nil
+                                state.worker = nil
+                            }
+                            state.cancelledPIDs.insert(warmWorker.process.processIdentifier)
                         }
-                        state.cancelledPIDs.insert(warmWorker.process.processIdentifier)
+                        terminateWorkerProcess(warmWorker)
                     }
-                    terminateWorkerProcess(warmWorker)
                 }
             }
 
-            // Cold/fresh path: start a brand-new persistent worker and dispatch immediately.
+            // Cold/fresh path: start a brand-new persistent worker and dispatch immediately with inline MCP schemas.
             do {
+                guard let payloadData = buildWirePayload(includeSchemas: true) else {
+                    throw AntigravityBridgeError.launchFailed("Mesaj JSON olarak kodlanamadı.")
+                }
                 let freshWorker = try createAndStartWorker(key: targetKey, cliPath: cliPath)
                 let replaced = lock.withLock { state -> (PersistentWorker?, ActiveTurn?) in
                     let prev = state.worker
@@ -528,6 +524,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                     if let prev {
                         state.cancelledPIDs.insert(prev.process.processIdentifier)
                     }
+                    freshWorker.sentSchemaPreamble = true
                     freshWorker.activeTurn = turn
                     state.worker = freshWorker
                     return (prev, prevTurn)
@@ -601,18 +598,25 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                 return .textDelta(delta)
             }
             let stateStr = (update["state"] as? String)?.uppercased() ?? "ACTIVE"
-            guard stateStr == "ACTIVE" else { return nil }
+            let stepType = (update["step_type"] as? String) ?? ""
+            let toolName = (update["tool_name"] as? String) ?? ""
 
-            if let toolName = update["tool_name"] as? String, !toolName.isEmpty {
+            if stateStr == "DONE" {
+                // Immediately clear "Araç çalışıyor..." once the tool itself finishes so HUD never looks stuck!
+                if !toolName.isEmpty || stepType.contains("tool") || stepType.contains("mcp") {
+                    return .statusUpdate("Yanıt hazırlanıyor...")
+                }
+                return nil
+            }
+
+            if !toolName.isEmpty {
                 return .statusUpdate(Self.friendlyToolLabel(toolName))
             }
-            if let stepType = update["step_type"] as? String {
-                if stepType.contains("tool") || stepType.contains("mcp") || stepType.contains("command") {
-                    return .statusUpdate("Araç çalışıyor...")
-                }
-                if stepType.contains("think") {
-                    return .statusUpdate("Düşünüyor...")
-                }
+            if stepType.contains("tool") || stepType.contains("mcp") || stepType.contains("command") {
+                return .statusUpdate("Araç çalışıyor...")
+            }
+            if stepType.contains("think") {
+                return .statusUpdate("Düşünüyor...")
             }
             return nil
 
@@ -630,6 +634,49 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    /// Composes a token-efficient context block; on Turn 1 of a persistent worker session, embeds exact
+    /// inline `uprise` MCP schemas so the model skips slow `read_file(*.json)` round-trips completely!
+    public static func composeContextPrompt(
+        userPrompt: String,
+        screenshotPath: String?,
+        accessibilitySummary: String?,
+        includeInlineMCPSchemas: Bool
+    ) -> String {
+        var contextHints: [String] = []
+        if let shot = screenshotPath, !shot.isEmpty {
+            contextHints.append("Ekran (kenarlarda 0..1000 cetveli var): \(shot)")
+        }
+        if let ax = accessibilitySummary, !ax.isEmpty {
+            contextHints.append("Aktif ortam:\n\(ax.prefix(750))")
+        }
+
+        var rules = """
+        [HIZ & HASSASİYET]
+        - TÜM (x,y) koordinatları 0..1000 normalize uzaydadır (piksel boyutu DEĞİL!). Ekran görüntüsünün 4 kenarındaki 100..900 cetvelinden TAM noktayı oku.
+        - Çoklu adımları TEK `uprise_run_actions` çağrısında birleştir (`capture_after:false`). Arka plandaki/odaksız penceredeki metin kutusuna yazacaksan önce odaklamak için aynı (x,y)'ye 150ms arayla 2 kez `click` + `type_text(press_enter:true)` ver.
+        - Aksiyon tamamlandığında ekstra ekran görüntüsü veya `read_file` ÇAĞIRMA; 1 kısa Türkçe cümleyle hemen bitir.
+        """
+
+        if includeInlineMCPSchemas {
+            rules += """
+
+            [Uprise MCP Şemaları — *.json okuma, doğrudan `call_mcp_tool(ServerName="uprise")` çağır]
+            - uprise_run_actions: {"actions_json":"[{\\"action\\":\\"click\\",\\"x\\":880,\\"y\\":835},{\\"action\\":\\"wait\\",\\"ms\\":150},{\\"action\\":\\"type_text\\",\\"text\\":\\"...\\",\\"press_enter\\":true}]","capture_after":false}
+              (action türleri: open_app{name}, open_url{url,browser?}, click{x,y,button?,click_count?}, type_text{text,press_enter?}, press_shortcut{key,modifiers?}, switch_desktop{direction,count?}, wait{ms})
+            - uprise_click: {"x":0..1000,"y":0..1000,"button":"left","click_count":1,"capture_after":false}
+            - uprise_type_text: {"text":"...","press_enter":true,"capture_after":false}
+            - uprise_press_shortcut: {"key":"q","modifiers":"cmd","capture_after":false}
+            - uprise_open_app: {"name":"Safari","capture_after":false}
+            - uprise_open_url: {"url":"https://...","browser":"Safari","capture_after":false}
+            - uprise_switch_desktop: {"direction":"left|right|mission_control|desktop_1..5","count":1,"capture_after":false}
+            - uprise_capture_screen: {} | uprise_zoom_region: {"x":0..1000,"y":0..1000,"width":250,"height":250}
+            """
+        }
+
+        let contextSection = contextHints.isEmpty ? "" : "\n\n[Uprise Bağlam]\n\(contextHints.joined(separator: "\n"))"
+        return "\(userPrompt)\(contextSection)\n\n\(rules)"
     }
 
     private static func friendlyToolLabel(_ toolName: String) -> String {

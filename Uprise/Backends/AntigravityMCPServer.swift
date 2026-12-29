@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -178,10 +179,10 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         ),
         ToolDeclaration(
             name: "uprise_run_actions",
-            description: "Birden fazla ardışık aksiyonu (open_app, open_url, click, type_text, press_shortcut, switch_desktop, wait) TEK araç çağrısında çalıştırarak LLM tur süresini 3-5x hızlandırır.",
+            description: "Birden fazla ardışık aksiyonu (open_app, open_url, click, type_text, press_shortcut, switch_desktop, wait) TEK araç çağrısında çalıştırır. TÜM x,y koordinatları 0..1000 normalize uzaydadır!",
             properties: [
-                "actions_json": .init(type: "string", description: "JSON dizisi, örn: [{\"action\":\"open_url\",\"url\":\"https://music.youtube.com\",\"browser\":\"Safari\"},{\"action\":\"wait\",\"ms\":1200},{\"action\":\"click\",\"x\":500,\"y\":500}]"),
-                "capture_after": .init(type: "boolean", description: "True ise tüm aksiyonlar bittikten sonra güncel ekran görüntüsünü ve AX özetini döner (varsayılan true).")
+                "actions_json": .init(type: "string", description: "JSON dizisi (x,y: 0..1000), örn: [{\"action\":\"click\",\"x\":880,\"y\":835},{\"action\":\"wait\",\"ms\":200},{\"action\":\"type_text\",\"text\":\"Merhaba\",\"press_enter\":true}]"),
+                "capture_after": .init(type: "boolean", description: "Varsayılan false (hız için!). Yalnızca sonrasında ekranı tekrar görmeniz gerekiyorsa true verin.")
             ],
             required: ["actions_json"]
         ),
@@ -459,7 +460,15 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                 ]
 
             case "uprise_click":
-                let pt = NormalizedPoint(x: dbl("x", default: 500), y: dbl("y", default: 500), displayID: displayID())
+                let rawX = dbl("x", default: 500)
+                let rawY = dbl("y", default: 500)
+                let targetDisplay = displayID()
+                let (pt, coordNote) = Self.resolveNormalizedClickPoint(
+                    rawX: rawX,
+                    rawY: rawY,
+                    displayID: targetDisplay,
+                    lastFrameSize: screenStreamer.latestCapturedFrame.map { ($0.width, $0.height) }
+                )
                 let label = str("target_label")
                 let frontBundle = accessibilityInspector.inspectFrontmostApplication()?.bundleIdentifier
                 let decision = await safetyGate.authorizeGUIClick(frontmostBundleID: frontBundle, targetLabel: label)
@@ -475,10 +484,14 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                     targetLabel: label,
                     destructiveApprovalToken: decision.singleUseToken?.token
                 )
-                let summary = "Tıklandı: (\(Int(pt.x)), \(Int(pt.y)))"
+                let activeNow = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+                }
+                let activeSuffix = activeNow.isEmpty ? "" : " → Aktif: \(activeNow)"
+                let summary = "Tıklandı: (\(Int(pt.x)), \(Int(pt.y)))\(activeSuffix)\(coordNote)"
                 if boolArg("capture_after") {
-                    try? await Task.sleep(for: .milliseconds(220))
-                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
+                    try? await Task.sleep(for: .milliseconds(200))
+                    return try await captureScreenMCPResult(displayID: targetDisplay, prefixText: summary)
                 }
                 return Self.mcpTextContent(summary)
 
@@ -565,9 +578,14 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                         return Self.mcpErrorContent("Adım \(index + 1) başarısız:\n" + logs.joined(separator: "\n"))
                     }
                 }
-                let summary = logs.joined(separator: "\n")
-                if boolArg("capture_after", default: true) {
-                    try? await Task.sleep(for: .milliseconds(250))
+                let activeAppNow = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+                }
+                let activeLine = activeAppNow.isEmpty ? "" : "\nÖndeki uygulama: \(activeAppNow)"
+                let summary = logs.joined(separator: "\n") + activeLine
+                // Default FALSE for speed: prevents a slow extra `read_file(media_0.jpg)` turn after the task is already finished!
+                if boolArg("capture_after", default: false) {
+                    try? await Task.sleep(for: .milliseconds(220))
                     return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
                 }
                 return Self.mcpTextContent(summary)
@@ -638,7 +656,7 @@ public final class AntigravityMCPServer: @unchecked Sendable {
             return [
                 "content": [
                     ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
-                    ["type": "text", "text": "\(header)Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
+                    ["type": "text", "text": "\(header)Ekran yakalandı (Display \(frame.displayID), koordinat uzayı: 0..1000)\n\(ax)"]
                 ]
             ]
         } catch {
@@ -653,12 +671,59 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                 return [
                     "content": [
                         ["type": "image", "data": data.base64EncodedString(), "mimeType": "image/jpeg"],
-                        ["type": "text", "text": "\(header)Live cached frame\n\(ax)"]
+                        ["type": "text", "text": "\(header)Canlı önbellek ekranı (koordinat uzayı: 0..1000)\n\(ax)"]
                     ]
                 ]
             }
             throw error
         }
+    }
+
+    /// Converts incoming click coordinates to strict 0...1000 normalized space.
+    /// If a model accidentally sends pixel/point coordinates (> 1000, e.g. 1100, 690 on a 1440x930 image),
+    /// rescales proportionally instead of silently clamping to the right/bottom screen edge (1000)!
+    public static func resolveNormalizedClickPoint(
+        rawX: Double,
+        rawY: Double,
+        displayID: CGDirectDisplayID?,
+        lastFrameSize: (width: Int, height: Int)? = nil
+    ) -> (point: NormalizedPoint, note: String) {
+        if rawX <= 1000.0 && rawY <= 1000.0 {
+            return (
+                NormalizedPoint(x: max(0, rawX), y: max(0, rawY), displayID: displayID),
+                ""
+            )
+        }
+
+        let mapper = CoordinateMapper()
+        let display = mapper.resolveDisplay(displayID: displayID, in: mapper.activeDisplays())
+
+        let refW: Double
+        let refH: Double
+        if let frame = lastFrameSize,
+           frame.width > 0, frame.height > 0,
+           rawX <= Double(frame.width) && rawY <= Double(frame.height) {
+            refW = Double(frame.width)
+            refH = Double(frame.height)
+        } else if rawX <= 1440.0 && rawY <= 960.0 && display.bounds.width > 1440.0 {
+            // Matches default 1440px live_context screenshot scale.
+            let ratio = display.bounds.height / max(1.0, display.bounds.width)
+            refW = 1440.0
+            refH = (1440.0 * ratio).rounded()
+        } else if rawX <= Double(display.bounds.width) && rawY <= Double(display.bounds.height) {
+            refW = Double(display.bounds.width)
+            refH = Double(display.bounds.height)
+        } else {
+            refW = Double(max(1, display.pixelWidth))
+            refH = Double(max(1, display.pixelHeight))
+        }
+
+        let normX = max(0.0, min(1000.0, (rawX / refW) * 1000.0))
+        let normY = max(0.0, min(1000.0, (rawY / refH) * 1000.0))
+        return (
+            NormalizedPoint(x: normX, y: normY, displayID: displayID),
+            " [piksel koordinatı otomatik 0..1000'e çevrildi]"
+        )
     }
 
     private func executeBatchAction(action: String, args: [String: Any]) async -> (ok: Bool, message: String) {

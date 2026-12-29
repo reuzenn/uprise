@@ -194,7 +194,47 @@ struct BackendsTests {
         let doneTool = Data("""
         {"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"uprise_click"}}
         """.utf8)
-        #expect(AntigravityBridgeClient.parseStreamJSONLine(doneTool) == nil)
+        #expect(AntigravityBridgeClient.parseStreamJSONLine(doneTool) == .statusUpdate("Yanıt hazırlanıyor..."))
+
+        // Inline MCP schemas are embedded on Turn 1 so models skip slow read_file(*.json) round-trips.
+        let turn1Prompt = AntigravityBridgeClient.composeContextPrompt(
+            userPrompt: "Tıkla",
+            screenshotPath: "/tmp/screen.jpg",
+            accessibilitySummary: nil,
+            includeInlineMCPSchemas: true
+        )
+        #expect(turn1Prompt.contains("uprise_run_actions"))
+        #expect(turn1Prompt.contains("0..1000"))
+
+        let turn2Prompt = AntigravityBridgeClient.composeContextPrompt(
+            userPrompt: "Devam",
+            screenshotPath: "/tmp/screen.jpg",
+            accessibilitySummary: nil,
+            includeInlineMCPSchemas: false
+        )
+        #expect(!turn2Prompt.contains("[Uprise MCP Şemaları"))
+
+        // Smart pixel-coordinate guard: rescales accidental pixel coordinates (>1000) instead of clamping to edge 1000!
+        let autoFixed = AntigravityMCPServer.resolveNormalizedClickPoint(
+            rawX: 1100,
+            rawY: 690,
+            displayID: nil,
+            lastFrameSize: (width: 1440, height: 930)
+        )
+        #expect(abs(autoFixed.point.x - 763.88) < 1.0)
+        #expect(abs(autoFixed.point.y - 741.93) < 1.0)
+        #expect(!autoFixed.note.isEmpty)
+
+        // Normal 0..1000 coordinates pass through untouched.
+        let normalPt = AntigravityMCPServer.resolveNormalizedClickPoint(
+            rawX: 880,
+            rawY: 835,
+            displayID: nil,
+            lastFrameSize: (width: 1440, height: 930)
+        )
+        #expect(normalPt.point.x == 880)
+        #expect(normalPt.point.y == 835)
+        #expect(normalPt.note.isEmpty)
 
         // Persistent stream-json input encoder produces valid newline-terminated NDJSON with event="user".
         let encoded = try #require(AntigravityBridgeClient.encodeStreamUserMessage("Safari'yi aç"))

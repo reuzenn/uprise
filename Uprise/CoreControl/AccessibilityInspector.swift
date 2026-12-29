@@ -44,6 +44,9 @@ public struct FrontmostAppSnapshot: Codable, Sendable, Equatable {
     /// True for Metal/OpenGL/3D engines (e.g. Blender, games) where AX tree is empty or opaque,
     /// signaling the agent to use `zoom_region` for 1:1 Retina inspection.
     public let isLikelyOpaqueRenderSurface: Bool
+    /// Snapshot of visible top-level on-screen windows (0...1000 normalized boxes) so the agent
+    /// immediately knows where every app sits on screen (even background Electron windows).
+    public let visibleWindowsSummary: [String]
     public let capturedAt: Date
 
     public init(
@@ -55,6 +58,7 @@ public struct FrontmostAppSnapshot: Codable, Sendable, Equatable {
         windowNormalizedRect: NormalizedRect?,
         elements: [AccessibleElementSummary],
         isLikelyOpaqueRenderSurface: Bool,
+        visibleWindowsSummary: [String] = [],
         capturedAt: Date = Date()
     ) {
         self.pid = pid
@@ -65,6 +69,7 @@ public struct FrontmostAppSnapshot: Codable, Sendable, Equatable {
         self.windowNormalizedRect = windowNormalizedRect
         self.elements = elements
         self.isLikelyOpaqueRenderSurface = isLikelyOpaqueRenderSurface
+        self.visibleWindowsSummary = visibleWindowsSummary
         self.capturedAt = capturedAt
     }
 
@@ -73,6 +78,9 @@ public struct FrontmostAppSnapshot: Codable, Sendable, Equatable {
         var lines: [String] = []
         lines.append("Aktif Uygulama: \(applicationName) (\(bundleIdentifier), PID \(pid))")
         lines.append("Pencere: \(windowTitle.isEmpty ? "(Başlıksız)" : windowTitle) | DisplayID: \(displayID)")
+        if !visibleWindowsSummary.isEmpty {
+            lines.append("Görünür Pencereler (0..1000): " + visibleWindowsSummary.joined(separator: " | "))
+        }
         if isLikelyOpaqueRenderSurface {
             lines.append("Not: AX ağacı zayıf/Metal-OpenGL yüzeyi algılandı — detaylı inceleme için `zoom_region` kullanın.")
         }
@@ -173,6 +181,11 @@ public final class AccessibilityInspector: Sendable {
         let displays = mapper.activeDisplays()
         let appElement = AXUIElementCreateApplication(pid)
 
+        // Enable accessibility tree for Electron/Chromium apps (Antigravity, VS Code, Chrome, Slack, Discord).
+        if AXIsProcessTrusted() {
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+
         let focusedWindow = copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
             ?? copyElementAttribute(appElement, attribute: kAXMainWindowAttribute as CFString)
 
@@ -188,6 +201,7 @@ public final class AccessibilityInspector: Sendable {
         }
 
         let windowNormalized = windowFrame.map { mapper.globalRectToNormalized($0, display: targetDisplay) }
+        let visibleWindows = collectVisibleWindowBoxes(display: targetDisplay, limit: 6)
 
         var collected: [AccessibleElementSummary] = []
         if let root = focusedWindow, AXIsProcessTrusted() {
@@ -218,8 +232,42 @@ public final class AccessibilityInspector: Sendable {
             displayID: targetDisplay.displayID,
             windowNormalizedRect: windowNormalized,
             elements: collected,
-            isLikelyOpaqueRenderSurface: matchesOpaqueBundle || isLargeWindowWithSparseAX
+            isLikelyOpaqueRenderSurface: matchesOpaqueBundle || isLargeWindowWithSparseAX,
+            visibleWindowsSummary: visibleWindows
         )
+    }
+
+    private func collectVisibleWindowBoxes(display: DisplayDescriptor, limit: Int) -> [String] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var results: [String] = []
+        var seenApps: Set<String> = []
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { continue }
+            guard let owner = info[kCGWindowOwnerName as String] as? String, !owner.isEmpty else { continue }
+            let lowerOwner = owner.lowercased()
+            if lowerOwner == "uprise" || lowerOwner == "dynamac" || lowerOwner == "window server" {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width >= 80, rect.height >= 60 else {
+                continue
+            }
+            let norm = mapper.globalRectToNormalized(rect, display: display)
+            guard norm.width >= 30, norm.height >= 30 else { continue }
+            let title = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let dedupKey = "\(owner)|\(Int(norm.x))|\(Int(norm.y))"
+            if seenApps.contains(dedupKey) { continue }
+            seenApps.insert(dedupKey)
+
+            let titlePart = title.isEmpty ? "" : " \"\(title.prefix(24))\""
+            results.append("\(owner)\(titlePart) box=(\(Int(norm.x)),\(Int(norm.y)),\(Int(norm.width)),\(Int(norm.height)))")
+            if results.count >= limit { break }
+        }
+        return results
     }
 
     private func traverse(

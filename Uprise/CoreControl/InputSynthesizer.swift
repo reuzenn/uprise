@@ -233,6 +233,8 @@ public final class InputSynthesizer: @unchecked Sendable {
 
         let globalPoint = mapper.normalizedToGlobal(target)
         try await moveCursorGlobal(to: globalPoint, dragButton: nil)
+        // Brief settle pause so Electron/WebKit hit-test layers register the exact cursor location before click.
+        try await Task.sleep(for: .milliseconds(20))
         try ensureNotHalted()
 
         let downType: CGEventType
@@ -477,9 +479,9 @@ public final class InputSynthesizer: @unchecked Sendable {
             up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
 
             down.post(tap: .cghidEventTap)
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(5))
             up.post(tap: .cghidEventTap)
-            try await Task.sleep(for: .milliseconds(14))
+            try await Task.sleep(for: .milliseconds(7))
         }
     }
 
