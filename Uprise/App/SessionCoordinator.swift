@@ -186,7 +186,7 @@ public final class SessionCoordinator: ObservableObject {
         static let workspacePath = "uprise.workspacePath"
         static let keepHUDVisible = "uprise.keepHUDAlwaysVisible"
         static let autoWatchScreen = "uprise.autoWatchScreen"
-        static let fastQuickModel = "uprise.fastModelForQuickTasks"
+        static let fastQuickModel = "uprise.overrideQuickWithHelium"
     }
 
     public init() {
@@ -207,7 +207,8 @@ public final class SessionCoordinator: ObservableObject {
         let savedWorkspace = UserDefaults.standard.string(forKey: Keys.workspacePath) ?? ""
         let savedKeepHUD = UserDefaults.standard.object(forKey: Keys.keepHUDVisible) as? Bool ?? true
         let savedAutoWatch = UserDefaults.standard.object(forKey: Keys.autoWatchScreen) as? Bool ?? true
-        let savedFastQuick = UserDefaults.standard.object(forKey: Keys.fastQuickModel) as? Bool ?? true
+        // Default FALSE so the user's explicitly selected model (e.g. Gemini Neon XHigh) is ALWAYS honored unless they opt in.
+        let savedFastQuick = UserDefaults.standard.object(forKey: Keys.fastQuickModel) as? Bool ?? false
 
         self.aiBackendMode = savedBackend
         self.desktopRelayTarget = savedRelay
@@ -841,22 +842,23 @@ public final class SessionCoordinator: ObservableObject {
         killSwitch.setAgentActive(true)
         isTaskRunning = true
 
-        // Smart Speed Routing: Quick Mode tasks run on fast Gemini Helium (Low) (~1-2s),
-        // while Project Mode tasks use the user's heavyweight selected model (e.g. Gemini Neon XHigh).
+        // Respect the user's selected model by default; only override to Helium Low when user explicitly enabled fastModelForQuickTasks.
         let routing = IntentRouter().classify(prompt)
         let effectiveModel: String? = (routing.mode == .quick && fastModelForQuickTasks)
             ? AntigravityBridgeClient.fastQuickModeModel
             : nil
-        let modelTag = (effectiveModel != nil) ? "⚡ Helium" : "🧠 \(antigravityModelName)"
+        let initialModelName = effectiveModel ?? antigravityModelName
+        let activeModelLabelLock = OSAllocatedUnfairLock(initialState: initialModelName)
 
-        lastStatusSummary = "\(modelTag) çalışıyor..."
+        lastStatusSummary = "\(initialModelName) çalışıyor..."
         powerManager.acquire(reason: "Uprise → Antigravity Pro görevi")
-        hudBridge.publish(.shortStatus("\(modelTag) yanıtlıyor..."))
+        hudBridge.publish(.shortStatus("\(initialModelName) yanıtlıyor..."))
 
         let profile = executionProfile
         let workDir = workspacePath
         let bridge = antigravityBridge
         let hud = hudBridge
+        let axInspector = accessibilityInspector
         let latestSavedScreen = URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(".uprise/live_context/latest_screen.jpg").path
 
@@ -880,11 +882,13 @@ public final class SessionCoordinator: ObservableObject {
                 }
             }
 
-            // Use already-cached live frame instantaneously (ZERO screenshot wait latency before sending!).
+            // Use already-cached live frame instantaneously and gather AX off MainActor (180ms hard cap).
             let screenshotPath: String? = FileManager.default.fileExists(atPath: latestSavedScreen)
                 ? latestSavedScreen
                 : nil
-            let axSummary = self.accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 12)
+            let axSummary: String? = await Task.detached(priority: .userInitiated) {
+                axInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 12)
+            }.value
 
             do {
                 let streamedAccumulator = OSAllocatedUnfairLock(initialState: "")
@@ -895,12 +899,25 @@ public final class SessionCoordinator: ObservableObject {
                     workspaceDirectory: workDir.isEmpty ? nil : workDir,
                     screenshotPath: screenshotPath,
                     accessibilitySummary: axSummary,
+                    onInitialized: { [weak self] actualModel in
+                        guard let actualModel, !actualModel.isEmpty else { return }
+                        activeModelLabelLock.withLock { $0 = actualModel }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeRunID == runID else { return }
+                            self.lastStatusSummary = "\(actualModel) çalışıyor..."
+                            let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
+                            if !alreadyHasText {
+                                hud.publish(.shortStatus("\(actualModel) düşünüyor..."))
+                            }
+                        }
+                    },
                     onStatusUpdate: { [weak self] status in
                         Task { @MainActor [weak self] in
                             guard let self, self.activeRunID == runID else { return }
                             let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
                             if !alreadyHasText {
-                                hud.publish(.shortStatus(status))
+                                let label = activeModelLabelLock.withLock { $0 }
+                                hud.publish(.shortStatus("\(label): \(status)"))
                             }
                         }
                     },
@@ -913,23 +930,25 @@ public final class SessionCoordinator: ObservableObject {
                             }
                             let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty else { return }
+                            let label = activeModelLabelLock.withLock { $0 }
                             if trimmed.count <= 120 && !trimmed.contains("\n") {
                                 hud.publish(.shortStatus(trimmed))
                             } else {
-                                hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmed))
+                                hud.publish(.longNote(title: "Antigravity (\(label))", markdown: trimmed))
                             }
                         }
                     }
                 )
 
                 guard self.activeRunID == runID else { return }
+                let finalLabel = activeModelLabelLock.withLock { $0 }
                 let trimmedFinal = finalResponse.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmedFinal.count <= 120 && !trimmedFinal.contains("\n") {
                     hud.publish(.shortStatus(trimmedFinal))
                 } else {
-                    hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmedFinal))
+                    hud.publish(.longNote(title: "Antigravity (\(finalLabel))", markdown: trimmedFinal))
                 }
-                self.lastStatusSummary = "Tamamlandı (\(modelTag))"
+                self.lastStatusSummary = "Tamamlandı (\(finalLabel))"
             } catch is CancellationError {
                 // Intentional cancellation (new prompt or Double-Esc Kill Switch) — do NOT show an error card!
                 return

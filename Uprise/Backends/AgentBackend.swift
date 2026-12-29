@@ -328,11 +328,20 @@ public enum UpriseToolCatalog {
         ),
         ToolDeclaration(
             name: "open_app",
-            description: "NSWorkspace ve mdfind ile macOS uygulamasını milisaniyede açar veya öne getirir.",
+            description: "NSWorkspace ve mdfind ile macOS uygulamasını milisaniyede açar veya öne getirir (başka masaüstündeyse otomatik o masaüstüne geçer).",
             properties: [
                 "name": .init(type: "string", description: "Uygulama adı veya bundle ID (örn. Safari, Blender, com.apple.Safari).")
             ],
             required: ["name"]
+        ),
+        ToolDeclaration(
+            name: "switch_desktop",
+            description: "macOS Masaüstleri (Spaces) arasında geçiş yapar (left, right, mission_control, desktop_1..desktop_9).",
+            properties: [
+                "direction": .init(type: "string", description: "left | right | mission_control | desktop_1..desktop_9"),
+                "count": .init(type: "integer", description: "Kaç masaüstü geçileceği (varsayılan 1).")
+            ],
+            required: ["direction"]
         ),
         ToolDeclaration(
             name: "open_url",

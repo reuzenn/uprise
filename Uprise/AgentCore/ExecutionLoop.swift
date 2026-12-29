@@ -590,6 +590,13 @@ public final class ExecutionLoop: @unchecked Sendable {
                 let outcome = await systemNavigator.openApplication(nameOrBundleID: query)
                 return await verifyPostAction(call: call, summary: outcome.message, preFrame: preFrame, success: outcome.success)
 
+            case "switch_desktop":
+                let dir = args["direction"] ?? "right"
+                let count = Int(args["count"] ?? "1") ?? 1
+                hudBridge.publish(.shortStatus("Masaüstü değiştiriliyor (\(dir))..."))
+                let outcome = try await systemNavigator.switchDesktop(direction: dir, count: count)
+                return await verifyPostAction(call: call, summary: outcome.message, preFrame: preFrame, success: outcome.success)
+
             case "open_url":
                 let url = args["url"] ?? ""
                 let browser = args["browser"]

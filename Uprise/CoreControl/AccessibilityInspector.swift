@@ -100,6 +100,8 @@ public final class AccessibilityInspector: Sendable {
     private let mapper: CoordinateMapper
     private let maxDepth: Int
     private let maxElements: Int
+    private let maxVisitedNodes: Int
+    private let maxInspectionDuration: TimeInterval
 
     private static let interactiveRoles: Set<String> = [
         "AXButton",
@@ -133,12 +135,16 @@ public final class AccessibilityInspector: Sendable {
 
     public init(
         mapper: CoordinateMapper = CoordinateMapper(),
-        maxDepth: Int = 6,
-        maxElements: Int = 80
+        maxDepth: Int = 4,
+        maxElements: Int = 45,
+        maxVisitedNodes: Int = 180,
+        maxInspectionDuration: TimeInterval = 0.18
     ) {
         self.mapper = mapper
         self.maxDepth = maxDepth
         self.maxElements = maxElements
+        self.maxVisitedNodes = maxVisitedNodes
+        self.maxInspectionDuration = maxInspectionDuration
     }
 
     /// Returns whether the process currently holds macOS Accessibility trust (non-prompting).
@@ -186,10 +192,12 @@ public final class AccessibilityInspector: Sendable {
         var collected: [AccessibleElementSummary] = []
         if let root = focusedWindow, AXIsProcessTrusted() {
             var visitedCount = 0
+            let deadline = ProcessInfo.processInfo.systemUptime + maxInspectionDuration
             traverse(
                 element: root,
                 depth: 0,
                 display: targetDisplay,
+                deadline: deadline,
                 visitedCount: &visitedCount,
                 results: &collected
             )
@@ -218,10 +226,14 @@ public final class AccessibilityInspector: Sendable {
         element: AXUIElement,
         depth: Int,
         display: DisplayDescriptor,
+        deadline: TimeInterval,
         visitedCount: inout Int,
         results: inout [AccessibleElementSummary]
     ) {
-        guard depth <= maxDepth, results.count < maxElements, visitedCount < 600 else { return }
+        guard depth <= maxDepth,
+              results.count < maxElements,
+              visitedCount < maxVisitedNodes,
+              ProcessInfo.processInfo.systemUptime < deadline else { return }
         visitedCount += 1
 
         let role = copyStringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
@@ -258,11 +270,14 @@ public final class AccessibilityInspector: Sendable {
 
         guard let children = copyChildren(element) else { return }
         for child in children {
-            if results.count >= maxElements || visitedCount >= 600 { break }
+            if results.count >= maxElements || visitedCount >= maxVisitedNodes || ProcessInfo.processInfo.systemUptime >= deadline {
+                break
+            }
             traverse(
                 element: child,
                 depth: depth + 1,
                 display: display,
+                deadline: deadline,
                 visitedCount: &visitedCount,
                 results: &results
             )

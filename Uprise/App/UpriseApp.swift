@@ -217,6 +217,15 @@ private struct UpriseMenuBarView: View {
             }
             .pickerStyle(.menu)
 
+            if coordinator.aiBackendMode == .antigravityPro {
+                Picker("Model", selection: $coordinator.antigravityModelName) {
+                    ForEach(AntigravityBridgeClient.presetModels, id: \.self) { model in
+                        Text(model).tag(model)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
             Picker("Profil", selection: $coordinator.executionProfile) {
                 ForEach(ExecutionProfile.allCases, id: \.self) { profile in
                     Text(profile.rawValue).tag(profile)
@@ -406,13 +415,17 @@ private struct UpriseSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Picker("Proje Modu Modeli", selection: $coordinator.antigravityModelName) {
+                    Picker("Aktif Model", selection: $coordinator.antigravityModelName) {
                         ForEach(AntigravityBridgeClient.presetModels, id: \.self) { m in
                             Text(m).tag(m)
                         }
                     }
 
-                    Toggle("Hızlı işlerde otomatik hızlı model (⚡ Gemini Helium Low — ~1-2 sn)", isOn: $coordinator.fastModelForQuickTasks)
+                    Text("Hız ipucu: Günlük hızlı ekran kontrolü için Gemini Helium (Low/Medium) ~1-2 sn yanıt verir; Gemini Neon (XHigh) ağır kodlama/planlama içindir ve daha uzun düşünür.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Toggle("Opsiyonel: Kısa komutlarda seçili model yerine Gemini Helium (Low) kullan", isOn: $coordinator.fastModelForQuickTasks)
 
                     Button("Yeni Antigravity Sohbeti Başlat") {
                         coordinator.resetAntigravityConversation()

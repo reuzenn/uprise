@@ -220,6 +220,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         workspaceDirectory: String? = nil,
         screenshotPath: String? = nil,
         accessibilitySummary: String? = nil,
+        onInitialized: (@Sendable (String?) -> Void)? = nil,
         onStatusUpdate: (@Sendable (String) -> Void)? = nil,
         onTextDelta: @escaping @Sendable (String) -> Void
     ) async throws -> String {
@@ -305,10 +306,11 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                 for line in lines {
                     guard let event = Self.parseStreamJSONLine(line) else { continue }
                     switch event {
-                    case .initialized(let cid, _):
+                    case .initialized(let cid, let actualModel):
                         if !cid.isEmpty {
                             self?.lock.withLock { $0.activeConversationID = cid }
                         }
+                        onInitialized?(actualModel)
                     case .statusUpdate(let status):
                         onStatusUpdate?(status)
                     case .textDelta(let delta):

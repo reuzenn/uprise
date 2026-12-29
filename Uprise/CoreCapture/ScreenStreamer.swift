@@ -456,10 +456,10 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         let (display, filter) = try await buildContentFilter(targetDisplayID: cfg.displayID)
         let desc = CoordinateMapper.descriptor(for: display.displayID)
 
-        // Compute safe even capture dimensions (capped at 2560px long edge for reliable SCStream allocation on 4K/5K/6K displays).
+        // Scale directly in WindowServer hardware to maxLongEdgePixels (even integers) for 4x lower CPU/memory load.
         let rawW = max(Int(display.width), desc.pixelWidth)
         let rawH = max(Int(display.height), desc.pixelHeight)
-        let maxStreamLongEdge = 2560
+        let maxStreamLongEdge = cfg.maxLongEdgePixels
         let scale = max(rawW, rawH) > maxStreamLongEdge
             ? Double(maxStreamLongEdge) / Double(max(rawW, rawH))
             : 1.0
@@ -515,15 +515,17 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     /// Captures a guaranteed forced frame (before/after any tool execution or for Checkpoint / Resume Diff).
-    /// Always excludes Uprise and DynaMac windows and updates the diff baseline.
+    /// Captures directly at hardware-scaled `maxLongEdgePixels` (~90 ms) while excluding Uprise & DynaMac windows.
     public func captureForcedFrame(displayID: CGDirectDisplayID? = nil) async throws -> CapturedFrame {
         let cfg = stateLock.withLock { $0.config }
         let targetID = displayID ?? cfg.displayID
-        let (fullImage, resolvedDisplayID) = try await captureFullResolutionImage(displayID: targetID)
+        let (overviewImage, resolvedDisplayID) = try await captureOverviewImage(
+            displayID: targetID,
+            maxLongEdge: cfg.maxLongEdgePixels
+        )
 
-        let resized = FrameDiffAnalyzer.resizeImage(fullImage, maxLongEdge: cfg.maxLongEdgePixels)
-        let fingerprint = FrameDiffAnalyzer.computeLumaFingerprint(from: fullImage)
-        guard let jpegData = FrameDiffAnalyzer.encodeJPEG(resized, quality: cfg.jpegQuality) else {
+        let fingerprint = FrameDiffAnalyzer.computeLumaFingerprint(from: overviewImage)
+        guard let jpegData = FrameDiffAnalyzer.encodeJPEG(overviewImage, quality: cfg.jpegQuality) else {
             throw ScreenStreamError.screenshotEncodingFailed
         }
 
@@ -532,7 +534,6 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
                 ? 1.0
                 : FrameDiffAnalyzer.diffFraction(between: state.lastSentFingerprint, and: fingerprint)
             state.lastSentFingerprint = fingerprint
-            state.latestFullResImage = fullImage
             state.activeDisplayID = resolvedDisplayID
             state.forceNextFrame = false
             return d
@@ -540,8 +541,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
         let frame = CapturedFrame(
             jpegData: jpegData,
-            width: resized.width,
-            height: resized.height,
+            width: overviewImage.width,
+            height: overviewImage.height,
             displayID: resolvedDisplayID,
             timestamp: Date(),
             diffFraction: diff,
@@ -555,6 +556,34 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
         handler?(frame)
         return frame
+    }
+
+    private func captureOverviewImage(
+        displayID: CGDirectDisplayID?,
+        maxLongEdge: Int
+    ) async throws -> (image: CGImage, displayID: CGDirectDisplayID) {
+        let (display, filter) = try await buildContentFilter(targetDisplayID: displayID)
+        let desc = CoordinateMapper.descriptor(for: display.displayID)
+
+        let rawW = max(Int(display.width), desc.pixelWidth)
+        let rawH = max(Int(display.height), desc.pixelHeight)
+        let scale = max(rawW, rawH) > maxLongEdge
+            ? Double(maxLongEdge) / Double(max(rawW, rawH))
+            : 1.0
+        let safeW = max(2, (Int((Double(rawW) * scale).rounded()) / 2) * 2)
+        let safeH = max(2, (Int((Double(rawH) * scale).rounded()) / 2) * 2)
+
+        let shotConfig = SCStreamConfiguration()
+        shotConfig.width = safeW
+        shotConfig.height = safeH
+        shotConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        shotConfig.showsCursor = true
+
+        let cgImage = try await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: shotConfig
+        )
+        return (cgImage, display.displayID)
     }
 
     /// Captures a native 1:1 Retina CGImage of the target display (excluding Uprise & DynaMac windows).

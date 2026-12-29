@@ -355,11 +355,34 @@ public final class InputSynthesizer: @unchecked Sendable {
         guard let keyCode = Self.virtualKeyCode(for: key) else {
             throw InputSynthesisError.unknownKey(key)
         }
-        let flags = Self.eventFlags(for: modifiers)
+        var flags = Self.eventFlags(for: modifiers)
+        // macOS HID arrow / navigation keys require .maskSecondaryFn + .maskNumericPad so WindowServer & Dock
+        // reliably recognize Mission Control and Space-switching shortcuts (Ctrl+Left/Right/Up/Down).
+        if Self.isArrowOrNavigationKey(keyCode) {
+            flags.insert(.maskSecondaryFn)
+            flags.insert(.maskNumericPad)
+        }
+
+        let modifierKeyCodes = Self.modifierVirtualKeyCodes(for: modifiers)
+        var runningFlags: CGEventFlags = []
+        for modCode in modifierKeyCodes {
+            try ensureNotHalted()
+            runningFlags.insert(Self.flagForModifierKeyCode(modCode))
+            try postKeyEvent(keyCode: modCode, keyDown: true, flags: runningFlags)
+            try await Task.sleep(for: .milliseconds(12))
+        }
+
+        try ensureNotHalted()
         try postKeyEvent(keyCode: keyCode, keyDown: true, flags: flags)
-        try await Task.sleep(for: .milliseconds(25))
+        try await Task.sleep(for: .milliseconds(32))
         try ensureNotHalted()
         try postKeyEvent(keyCode: keyCode, keyDown: false, flags: flags)
+
+        for modCode in modifierKeyCodes.reversed() {
+            try await Task.sleep(for: .milliseconds(10))
+            runningFlags.remove(Self.flagForModifierKeyCode(modCode))
+            try postKeyEvent(keyCode: modCode, keyDown: false, flags: runningFlags)
+        }
     }
 
     // MARK: - Private Helpers
@@ -383,8 +406,8 @@ public final class InputSynthesizer: @unchecked Sendable {
         }
 
         let speed = configLock.withLock { $0.cursorSpeedMultiplier }
-        // Duration scales gracefully with distance (120 ms to 420 ms at 1.0x speed).
-        let baseDuration = min(0.42, max(0.10, Double(distance) / 2200.0)) / speed
+        // Snappy, smooth human-like Bezier duration (65 ms to 260 ms at 1.0x speed).
+        let baseDuration = min(0.26, max(0.065, Double(distance) / 3400.0)) / speed
         let hz = 120.0
         let totalSteps = max(4, Int((baseDuration * hz).rounded()))
         let stepNanos = UInt64((1.0 / hz) * 1_000_000_000)
@@ -515,7 +538,7 @@ public final class InputSynthesizer: @unchecked Sendable {
         try await Task.sleep(for: .milliseconds(30))
         try postKeyEvent(keyCode: CGKeyCode(kVK_ANSI_V), keyDown: false, flags: .maskCommand)
         // Give the receiving application time to read the clipboard before restoration.
-        try await Task.sleep(for: .milliseconds(160))
+        try await Task.sleep(for: .milliseconds(95))
     }
 
     private func postKeyEvent(keyCode: CGKeyCode, keyDown: Bool, flags: CGEventFlags) throws {
@@ -547,6 +570,49 @@ public final class InputSynthesizer: @unchecked Sendable {
             }
         }
         return flags
+    }
+
+    private static func isArrowOrNavigationKey(_ keyCode: CGKeyCode) -> Bool {
+        let navCodes: Set<CGKeyCode> = [
+            CGKeyCode(kVK_LeftArrow),
+            CGKeyCode(kVK_RightArrow),
+            CGKeyCode(kVK_UpArrow),
+            CGKeyCode(kVK_DownArrow),
+            CGKeyCode(kVK_Home),
+            CGKeyCode(kVK_End),
+            CGKeyCode(kVK_PageUp),
+            CGKeyCode(kVK_PageDown)
+        ]
+        return navCodes.contains(keyCode)
+    }
+
+    private static func modifierVirtualKeyCodes(for modifiers: [String]) -> [CGKeyCode] {
+        var codes: [CGKeyCode] = []
+        for mod in modifiers {
+            switch mod.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "ctrl", "control":
+                codes.append(CGKeyCode(kVK_Control))
+            case "opt", "option", "alt":
+                codes.append(CGKeyCode(kVK_Option))
+            case "shift":
+                codes.append(CGKeyCode(kVK_Shift))
+            case "cmd", "command", "meta", "super":
+                codes.append(CGKeyCode(kVK_Command))
+            default:
+                break
+            }
+        }
+        return codes
+    }
+
+    private static func flagForModifierKeyCode(_ code: CGKeyCode) -> CGEventFlags {
+        switch Int(code) {
+        case kVK_Control: return .maskControl
+        case kVK_Option: return .maskAlternate
+        case kVK_Shift: return .maskShift
+        case kVK_Command: return .maskCommand
+        default: return []
+        }
     }
 
     public static func virtualKeyCode(for key: String) -> CGKeyCode? {

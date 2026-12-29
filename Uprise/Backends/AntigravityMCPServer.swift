@@ -141,11 +141,24 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         ),
         ToolDeclaration(
             name: "uprise_open_app",
-            description: "NSWorkspace ve mdfind ile uygulamayı milisaniyede açar.",
+            description: "NSWorkspace ve mdfind ile uygulamayı milisaniyede açar (uygulama başka masaüstündeyse otomatik o masaüstüne geçer).",
             properties: [
                 "name": .init(type: "string", description: "Uygulama adı veya bundle ID.")
             ],
             required: ["name"]
+        ),
+        ToolDeclaration(
+            name: "uprise_switch_desktop",
+            description: "macOS Masaüstleri (Spaces) arasında güvenilir şekilde geçiş yapar veya Mission Control açar.",
+            properties: [
+                "direction": .init(
+                    type: "string",
+                    description: "left | right | mission_control | app_expose | desktop_1..desktop_9",
+                    enumValues: ["left", "right", "mission_control", "app_expose", "desktop_1", "desktop_2", "desktop_3", "desktop_4", "desktop_5"]
+                ),
+                "count": .init(type: "integer", description: "Kaç masaüstü kaydırılacağı (varsayılan 1).")
+            ],
+            required: ["direction"]
         ),
         ToolDeclaration(
             name: "uprise_overlay_draw",
@@ -465,6 +478,12 @@ public final class AntigravityMCPServer: @unchecked Sendable {
 
             case "uprise_open_app":
                 let outcome = await systemNavigator.openApplication(nameOrBundleID: str("name") ?? "")
+                return outcome.success ? Self.mcpTextContent(outcome.message) : Self.mcpErrorContent(outcome.message)
+
+            case "uprise_switch_desktop":
+                let dir = str("direction") ?? "right"
+                let count = Int(dbl("count", default: 1))
+                let outcome = try await systemNavigator.switchDesktop(direction: dir, count: count)
                 return outcome.success ? Self.mcpTextContent(outcome.message) : Self.mcpErrorContent(outcome.message)
 
             case "uprise_overlay_draw":

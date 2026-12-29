@@ -99,6 +99,7 @@ struct BackendsTests {
         let listResult = try #require(listObj["result"] as? [String: Any])
         let tools = try #require(listResult["tools"] as? [[String: Any]])
         #expect(tools.contains(where: { ($0["name"] as? String) == "uprise_zoom_region" }))
+        #expect(tools.contains(where: { ($0["name"] as? String) == "uprise_switch_desktop" }))
         #expect(tools.contains(where: { ($0["name"] as? String) == "uprise_plan_status" }))
 
         // 3. tools/call -> uprise_plan_status read

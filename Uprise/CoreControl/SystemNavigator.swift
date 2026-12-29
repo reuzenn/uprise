@@ -184,6 +184,142 @@ public final class SystemNavigator: Sendable {
         )
     }
 
+    /// Switches macOS Spaces (Desktops) reliably using native HID Control+Arrow/Digit sequences
+    /// (with Mission Control app launch for `mission_control`) and waits cleanly for the Space transition animation.
+    public func switchDesktop(direction: String, count: Int = 1) async throws -> NavigationOutcome {
+        let norm = direction.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let steps = max(1, min(8, count))
+
+        if norm == "mission_control" || norm == "missioncontrol" || norm == "overview" {
+            let mcURL = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+            if FileManager.default.fileExists(atPath: mcURL.path) {
+                let outcome = await launchApplication(at: mcURL, method: "MissionControlApp")
+                try await Task.sleep(for: .milliseconds(350))
+                return outcome
+            }
+            if let synth = inputSynthesizer {
+                try await synth.pressShortcut(key: "up", modifiers: ["ctrl"])
+                try await Task.sleep(for: .milliseconds(350))
+                return NavigationOutcome(success: true, method: "HID.Ctrl+Up", message: "Mission Control açıldı.")
+            }
+        }
+
+        guard let synthesizer = inputSynthesizer else {
+            return NavigationOutcome(
+                success: false,
+                method: "switchDesktop",
+                message: "Masaüstü değiştirmek için InputSynthesizer yapılandırılmadı."
+            )
+        }
+
+        // Direct numbered Desktop 1...9 (`Ctrl+1` ... `Ctrl+9`)
+        if let digit = Self.extractDesktopNumber(from: norm) {
+            try await synthesizer.pressShortcut(key: String(digit), modifiers: ["ctrl"])
+            try await Task.sleep(for: .milliseconds(450))
+            return NavigationOutcome(
+                success: true,
+                method: "HID.Ctrl+\(digit)",
+                message: "Masaüstü \(digit) konumuna geçildi."
+            )
+        }
+
+        let arrowKey: String
+        let appleScriptKeyCode: Int
+        let label: String
+        switch norm {
+        case "left", "prev", "previous", "sol", "sola", "onceki", "önceki":
+            arrowKey = "left"
+            appleScriptKeyCode = 123
+            label = "sola"
+        case "right", "next", "sag", "sağ", "saga", "sağa", "sonraki":
+            arrowKey = "right"
+            appleScriptKeyCode = 124
+            label = "sağa"
+        case "app_expose", "expose", "down":
+            arrowKey = "down"
+            appleScriptKeyCode = 125
+            label = "App Exposé"
+        default:
+            return NavigationOutcome(
+                success: false,
+                method: "switchDesktop",
+                message: "Geçersiz masaüstü yönü: '\(direction)'. Kullanım: left, right, mission_control, desktop_1..desktop_9."
+            )
+        }
+
+        var usedFallback = false
+        for i in 0..<steps {
+            let beforeWindows = Self.currentOnScreenWindowSignature()
+            try await synthesizer.pressShortcut(key: arrowKey, modifiers: ["ctrl"])
+            try await Task.sleep(for: .milliseconds(280))
+
+            // If WindowServer/Dock ignored HID Ctrl+Arrow on this macOS build, fall back seamlessly to System Events.
+            let afterWindows = Self.currentOnScreenWindowSignature()
+            if beforeWindows == afterWindows {
+                usedFallback = true
+                _ = try? await runAppleScript("tell application \"System Events\" to key code \(appleScriptKeyCode) using control down")
+                try await Task.sleep(for: .milliseconds(360))
+            } else if i + 1 < steps {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+
+        return NavigationOutcome(
+            success: true,
+            method: usedFallback ? "SystemEvents.Ctrl+\(arrowKey)" : "HID.Ctrl+\(arrowKey)",
+            message: "Masaüstü \(steps) adım \(label) değiştirildi."
+        )
+    }
+
+    private static func currentOnScreenWindowSignature() -> Set<Int> {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var ids: Set<Int> = []
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            if layer == 0, let num = info[kCGWindowNumber as String] as? Int {
+                ids.insert(num)
+            }
+        }
+        return ids
+    }
+
+    private func runAppleScript(_ script: String) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+            process.terminationHandler = { _ in
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                continuation.resume(returning: String(data: data, encoding: .utf8) ?? "")
+            }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private static func extractDesktopNumber(from raw: String) -> Int? {
+        if let direct = Int(raw), (1...9).contains(direct) {
+            return direct
+        }
+        for prefix in ["desktop_", "desktop", "space_", "space", "masaustu_", "masaüstü_", "masaustu", "masaüstü"] {
+            if raw.hasPrefix(prefix) {
+                let tail = String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if let n = Int(tail), (1...9).contains(n) {
+                    return n
+                }
+            }
+        }
+        return nil
+    }
+
     /// Visual Spotlight (`Cmd+Space`) fallback — strictly reserved for cases requiring visual search UI.
     public func openViaSpotlightUI(query: String) async throws -> NavigationOutcome {
         guard let synthesizer = inputSynthesizer else {
