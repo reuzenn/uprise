@@ -406,8 +406,8 @@ public final class InputSynthesizer: @unchecked Sendable {
         }
 
         let speed = configLock.withLock { $0.cursorSpeedMultiplier }
-        // Snappy, smooth human-like Bezier duration (65 ms to 260 ms at 1.0x speed).
-        let baseDuration = min(0.26, max(0.065, Double(distance) / 3400.0)) / speed
+        // Natural, smooth human-like Bezier duration (100 ms to 420 ms at 1.0x speed).
+        let baseDuration = min(0.42, max(0.10, Double(distance) / 2200.0)) / speed
         let hz = 120.0
         let totalSteps = max(4, Int((baseDuration * hz).rounded()))
         let stepNanos = UInt64((1.0 / hz) * 1_000_000_000)

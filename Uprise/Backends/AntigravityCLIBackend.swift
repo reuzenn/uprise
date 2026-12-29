@@ -99,33 +99,48 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
     public static let fastQuickModeModel = "Gemini Helium (Low)"
 
     public static let presetModels: [String] = [
+        "Gemini Neon (Low)",
+        "Gemini Neon (Medium)",
+        "Gemini Neon (High)",
+        "Gemini Neon (XHigh)",
         "Gemini Helium (Low)",
         "Gemini Helium (Medium)",
         "Gemini Helium (High)",
-        "Varsayılan (Antigravity Pro)",
-        "Gemini Neon (High)",
-        "Gemini Neon (XHigh)",
+        "Gemini Helium (XHigh)",
+        "Gemini Carbon (Low)",
+        "Gemini Carbon (Medium)",
         "Gemini Carbon (High)",
+        "Gemini Hydrogen (Low)",
+        "Gemini Hydrogen (Medium)",
+        "Gemini Hydrogen (High)",
         "Orchestrator (Neon)",
-        "Claude Sonnet 5.5 (High)"
+        "Orchestrator (Carbon)",
+        "Claude Sonnet 5.5 (High)",
+        "Claude Opus 5.5 (High)",
+        "Varsayılan (Antigravity Pro)"
     ]
 
     private struct SharedState: @unchecked Sendable {
         var activeConversationID: String?
         var runningProcess: Process?
         var cancelledPIDs: Set<Int32> = []
-        var preferredModel: String = "Gemini Helium (Low)"
+        var preferredModel: String = "Gemini Neon (Low)"
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: SharedState())
 
     public init() {}
 
-    /// Pre-warms the shared local Antigravity CLI server (`agy server start`) in the background
-    /// so every voice/text turn avoids cold-start latency and answers in ~1–2 seconds.
+    /// Pre-warms (and updates if stale) the shared local Antigravity CLI server (`agy server start/restart`)
+    /// so every turn attaches directly without cold-boot overhead.
     public static func warmUpSharedServer() async {
         guard let cliPath = locateAntigravityCLI() else { return }
-        _ = try? await runSimpleCLI(executable: cliPath, arguments: ["server", "start"])
+        let status = (try? await runSimpleCLI(executable: cliPath, arguments: ["server", "status"])) ?? ""
+        if status.contains("Update: available") {
+            _ = try? await runSimpleCLI(executable: cliPath, arguments: ["server", "restart"])
+        } else if !status.contains("Status: running") {
+            _ = try? await runSimpleCLI(executable: cliPath, arguments: ["server", "start"])
+        }
     }
 
     public func setPreferredModel(_ model: String) {
@@ -243,7 +258,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
 
             [Uprise Bağlam]
             \(contextHints.joined(separator: "\n"))
-            (Kısa ve net Türkçe yanıt ver; gerekirse `uprise` MCP araçlarını kullan.)
+            (Kısa Türkçe yanıt ver. Hız için çoklu GUI adımlarını tek çağrıda `uprise_run_actions` ile birleştir, web siteleri için `uprise_open_url`, işlem sonrası ekran görmek için `capture_after:true` kullan.)
             """
         }
 

@@ -109,23 +109,26 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         ),
         ToolDeclaration(
             name: "uprise_click",
-            description: "İmleci yumuşak Bézier eğrisiyle (x, y) normalize koordinatına taşır ve tıklar.",
+            description: "İmleci yumuşak Bézier eğrisiyle (x, y) normalize koordinatına taşır ve tıklar. `capture_after:true` ile ekstra tur harcamadan güncel ekranı döner.",
             properties: [
                 "x": .init(type: "number", description: "Yatay koordinat (0..1000)."),
                 "y": .init(type: "number", description: "Dikey koordinat (0..1000)."),
                 "button": .init(type: "string", description: "left, right, center", enumValues: ["left", "right", "center"]),
                 "click_count": .init(type: "integer", description: "1 veya 2."),
                 "display_id": .init(type: "integer", description: "Opsiyonel hedef ekran ID."),
-                "target_label": .init(type: "string", description: "Tıklanan UI öğesinin etiketi.")
+                "target_label": .init(type: "string", description: "Tıklanan UI öğesinin etiketi."),
+                "capture_after": .init(type: "boolean", description: "True ise tıklama sonrası güncel ekran görüntüsünü aynı yanıtta döner.")
             ],
             required: ["x", "y"]
         ),
         ToolDeclaration(
             name: "uprise_type_text",
-            description: "Türkçe Q ve Unicode destekli metni FocusGuard korumasıyla yazar.",
+            description: "Türkçe Q ve Unicode destekli metni FocusGuard korumasıyla yazar. İsteğe bağlı `press_enter:true` ve `capture_after:true` destekler.",
             properties: [
                 "text": .init(type: "string", description: "Yazılacak metin."),
-                "expected_bundle_id": .init(type: "string", description: "FocusGuard için beklenen uygulama bundle ID.")
+                "expected_bundle_id": .init(type: "string", description: "FocusGuard için beklenen uygulama bundle ID."),
+                "press_enter": .init(type: "boolean", description: "True ise yazdıktan hemen sonra Enter tuşuna basar."),
+                "capture_after": .init(type: "boolean", description: "True ise yazma sonrası güncel ekranı aynı yanıtta döner.")
             ],
             required: ["text"]
         ),
@@ -135,30 +138,52 @@ public final class AntigravityMCPServer: @unchecked Sendable {
             properties: [
                 "key": .init(type: "string", description: "Tuş adı."),
                 "modifiers": .init(type: "string", description: "Virgülle ayrılmış niteleyiciler (cmd,shift,option,ctrl)."),
-                "expected_bundle_id": .init(type: "string", description: "FocusGuard bundle ID.")
+                "expected_bundle_id": .init(type: "string", description: "FocusGuard bundle ID."),
+                "capture_after": .init(type: "boolean", description: "True ise kısayol sonrası ekranı aynı yanıtta döner.")
             ],
             required: ["key"]
         ),
         ToolDeclaration(
             name: "uprise_open_app",
-            description: "NSWorkspace ve mdfind ile uygulamayı milisaniyede açar (uygulama başka masaüstündeyse otomatik o masaüstüne geçer).",
+            description: "NSWorkspace ve mdfind ile uygulamayı milisaniyede açar (başka masaüstündeyse otomatik o masaüstüne geçer).",
             properties: [
-                "name": .init(type: "string", description: "Uygulama adı veya bundle ID.")
+                "name": .init(type: "string", description: "Uygulama adı veya bundle ID."),
+                "capture_after": .init(type: "boolean", description: "True ise açılış sonrası ekranı aynı yanıtta döner.")
             ],
             required: ["name"]
         ),
         ToolDeclaration(
+            name: "uprise_open_url",
+            description: "Bir URL'yi (örn. https://music.youtube.com) doğrudan Safari veya varsayılan tarayıcıda tek adımda açar.",
+            properties: [
+                "url": .init(type: "string", description: "Açılacak URL."),
+                "browser": .init(type: "string", description: "Opsiyonel tarayıcı adı (örn. Safari)."),
+                "capture_after": .init(type: "boolean", description: "True ise açılış sonrası ekranı aynı yanıtta döner.")
+            ],
+            required: ["url"]
+        ),
+        ToolDeclaration(
             name: "uprise_switch_desktop",
-            description: "macOS Masaüstleri (Spaces) arasında güvenilir şekilde geçiş yapar veya Mission Control açar.",
+            description: "macOS Masaüstleri (Spaces) arasında geçiş yapar (left, right, mission_control, desktop_1..desktop_9). Varsayılan olarak left/right açıktır.",
             properties: [
                 "direction": .init(
                     type: "string",
                     description: "left | right | mission_control | app_expose | desktop_1..desktop_9",
                     enumValues: ["left", "right", "mission_control", "app_expose", "desktop_1", "desktop_2", "desktop_3", "desktop_4", "desktop_5"]
                 ),
-                "count": .init(type: "integer", description: "Kaç masaüstü kaydırılacağı (varsayılan 1).")
+                "count": .init(type: "integer", description: "Kaç masaüstü kaydırılacağı (varsayılan 1)."),
+                "capture_after": .init(type: "boolean", description: "True ise geçiş sonrası yeni masaüstünün ekranını aynı yanıtta döner.")
             ],
             required: ["direction"]
+        ),
+        ToolDeclaration(
+            name: "uprise_run_actions",
+            description: "Birden fazla ardışık aksiyonu (open_app, open_url, click, type_text, press_shortcut, switch_desktop, wait) TEK araç çağrısında çalıştırarak LLM tur süresini 3-5x hızlandırır.",
+            properties: [
+                "actions_json": .init(type: "string", description: "JSON dizisi, örn: [{\"action\":\"open_url\",\"url\":\"https://music.youtube.com\",\"browser\":\"Safari\"},{\"action\":\"wait\",\"ms\":1200},{\"action\":\"click\",\"x\":500,\"y\":500}]"),
+                "capture_after": .init(type: "boolean", description: "True ise tüm aksiyonlar bittikten sonra güncel ekran görüntüsünü ve AX özetini döner (varsayılan true).")
+            ],
+            required: ["actions_json"]
         ),
         ToolDeclaration(
             name: "uprise_overlay_draw",
@@ -398,6 +423,14 @@ public final class AntigravityMCPServer: @unchecked Sendable {
             if let s = arguments[key] as? String, let d = Double(s) { return d }
             return fallback
         }
+        func boolArg(_ key: String, default fallback: Bool = false) -> Bool {
+            if let b = arguments[key] as? Bool { return b }
+            if let n = arguments[key] as? NSNumber { return n.boolValue }
+            if let s = arguments[key] as? String {
+                return ["true", "1", "yes"].contains(s.lowercased())
+            }
+            return fallback
+        }
         func displayID() -> CGDirectDisplayID? {
             if let n = arguments["display_id"] as? NSNumber { return n.uint32Value }
             if let s = arguments["display_id"] as? String, let u = UInt32(s) { return u }
@@ -407,14 +440,7 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         do {
             switch name {
             case "uprise_capture_screen":
-                let frame = try await screenStreamer.captureForcedFrame(displayID: displayID())
-                let ax = accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary() ?? ""
-                return [
-                    "content": [
-                        ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
-                        ["type": "text", "text": "Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
-                    ]
-                ]
+                return try await captureScreenMCPResult(displayID: displayID(), prefixText: nil)
 
             case "uprise_zoom_region":
                 let rect = NormalizedRect(
@@ -449,12 +475,27 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                     targetLabel: label,
                     destructiveApprovalToken: decision.singleUseToken?.token
                 )
-                return Self.mcpTextContent("Tıklandı: (\(Int(pt.x)), \(Int(pt.y)))")
+                let summary = "Tıklandı: (\(Int(pt.x)), \(Int(pt.y)))"
+                if boolArg("capture_after") {
+                    try? await Task.sleep(for: .milliseconds(220))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
+                }
+                return Self.mcpTextContent(summary)
 
             case "uprise_type_text":
                 let text = str("text") ?? ""
-                try await inputSynthesizer.typeText(text, expectedBundleID: str("expected_bundle_id"))
-                return Self.mcpTextContent("Yazıldı (\(text.count) karakter).")
+                let expected = str("expected_bundle_id")
+                try await inputSynthesizer.typeText(text, expectedBundleID: expected)
+                if boolArg("press_enter") {
+                    try await Task.sleep(for: .milliseconds(60))
+                    try await inputSynthesizer.pressShortcut(key: "return", expectedBundleID: expected)
+                }
+                let summary = "Yazıldı (\(text.count) karakter)\(boolArg("press_enter") ? " + Enter" : "")."
+                if boolArg("capture_after") {
+                    try? await Task.sleep(for: .milliseconds(220))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
+                }
+                return Self.mcpTextContent(summary)
 
             case "uprise_press_shortcut":
                 let key = str("key") ?? ""
@@ -474,17 +515,62 @@ public final class AntigravityMCPServer: @unchecked Sendable {
                     expectedBundleID: expected,
                     destructiveApprovalToken: decision.singleUseToken?.token
                 )
-                return Self.mcpTextContent("Kısayol gönderildi: \(mods.joined(separator: "+"))+\(key)")
+                let summary = "Kısayol gönderildi: \(mods.joined(separator: "+"))+\(key)"
+                if boolArg("capture_after") {
+                    try? await Task.sleep(for: .milliseconds(220))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
+                }
+                return Self.mcpTextContent(summary)
 
             case "uprise_open_app":
                 let outcome = await systemNavigator.openApplication(nameOrBundleID: str("name") ?? "")
-                return outcome.success ? Self.mcpTextContent(outcome.message) : Self.mcpErrorContent(outcome.message)
+                guard outcome.success else { return Self.mcpErrorContent(outcome.message) }
+                if boolArg("capture_after") {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: outcome.message)
+                }
+                return Self.mcpTextContent(outcome.message)
+
+            case "uprise_open_url":
+                let outcome = await systemNavigator.openURL(str("url") ?? "", preferredBrowser: str("browser"))
+                guard outcome.success else { return Self.mcpErrorContent(outcome.message) }
+                if boolArg("capture_after") {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: outcome.message)
+                }
+                return Self.mcpTextContent(outcome.message)
 
             case "uprise_switch_desktop":
                 let dir = str("direction") ?? "right"
                 let count = Int(dbl("count", default: 1))
                 let outcome = try await systemNavigator.switchDesktop(direction: dir, count: count)
-                return outcome.success ? Self.mcpTextContent(outcome.message) : Self.mcpErrorContent(outcome.message)
+                guard outcome.success else { return Self.mcpErrorContent(outcome.message) }
+                if boolArg("capture_after") {
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: outcome.message)
+                }
+                return Self.mcpTextContent(outcome.message)
+
+            case "uprise_run_actions":
+                guard let rawJSON = str("actions_json"),
+                      let jsonData = rawJSON.data(using: .utf8),
+                      let steps = try? JSONSerialization.jsonObject(with: jsonData) as? [[String: Any]] else {
+                    return Self.mcpErrorContent("Geçersiz actions_json dizisi.")
+                }
+                var logs: [String] = []
+                for (index, step) in steps.prefix(15).enumerated() {
+                    let act = (step["action"] as? String)?.lowercased() ?? ""
+                    let stepResult = await executeBatchAction(action: act, args: step)
+                    logs.append("\(index + 1). \(stepResult.message)")
+                    if !stepResult.ok {
+                        return Self.mcpErrorContent("Adım \(index + 1) başarısız:\n" + logs.joined(separator: "\n"))
+                    }
+                }
+                let summary = logs.joined(separator: "\n")
+                if boolArg("capture_after", default: true) {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    return try await captureScreenMCPResult(displayID: displayID(), prefixText: summary)
+                }
+                return Self.mcpTextContent(summary)
 
             case "uprise_overlay_draw":
                 let shape = (str("shape") ?? "circle").lowercased()
@@ -536,6 +622,49 @@ public final class AntigravityMCPServer: @unchecked Sendable {
         } catch {
             return Self.mcpErrorContent(error.localizedDescription)
         }
+    }
+
+    private func captureScreenMCPResult(
+        displayID: CGDirectDisplayID?,
+        prefixText: String?
+    ) async throws -> [String: Any] {
+        // Use fast compact 1280px / 0.62 JPEG config for rapid vision uploads (zoom_region remains full Retina).
+        screenStreamer.updateConfig(ScreenStreamConfig(maxLongEdgePixels: 1280, jpegQuality: 0.62))
+        let frame = try await screenStreamer.captureForcedFrame(displayID: displayID)
+        let ax = accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 30) ?? ""
+        let header = prefixText.map { "\($0)\n" } ?? ""
+        return [
+            "content": [
+                ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
+                ["type": "text", "text": "\(header)Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
+            ]
+        ]
+    }
+
+    private func executeBatchAction(action: String, args: [String: Any]) async -> (ok: Bool, message: String) {
+        let mappedTool: String
+        switch action {
+        case "open_app", "uprise_open_app": mappedTool = "uprise_open_app"
+        case "open_url", "uprise_open_url": mappedTool = "uprise_open_url"
+        case "click", "uprise_click": mappedTool = "uprise_click"
+        case "type_text", "type", "uprise_type_text": mappedTool = "uprise_type_text"
+        case "press_shortcut", "shortcut", "uprise_press_shortcut": mappedTool = "uprise_press_shortcut"
+        case "switch_desktop", "uprise_switch_desktop": mappedTool = "uprise_switch_desktop"
+        case "overlay_draw", "uprise_overlay_draw": mappedTool = "uprise_overlay_draw"
+        case "wait":
+            let ms = min(5_000, max(50, (args["ms"] as? Int) ?? (args["milliseconds"] as? Int) ?? 400))
+            try? await Task.sleep(for: .milliseconds(ms))
+            return (true, "\(ms) ms beklendi.")
+        default:
+            return (false, "Desteklenmeyen toplu aksiyon: \(action)")
+        }
+
+        var cleanArgs = args
+        cleanArgs["capture_after"] = false
+        let res = await executeExposedTool(name: mappedTool, arguments: cleanArgs)
+        let isErr = (res["isError"] as? Bool) ?? false
+        let text = ((res["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "Tamamlandı"
+        return (!isErr, text)
     }
 
     private static func mcpTextContent(_ text: String) -> [String: Any] {
