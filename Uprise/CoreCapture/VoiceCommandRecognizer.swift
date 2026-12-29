@@ -42,6 +42,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
     public struct Callbacks: Sendable {
         public var onPartialTranscript: (@Sendable (String) -> Void)?
         public var onFinalTranscript: (@Sendable (String) -> Void)?
+        public var onListeningEnded: (@Sendable () -> Void)?
         public var onAudioLevel: (@Sendable (Float, Bool) -> Void)?
         public var onVADSuppressionChanged: (@Sendable (Bool) -> Void)?
         public var onError: (@Sendable (String) -> Void)?
@@ -49,12 +50,14 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         public init(
             onPartialTranscript: (@Sendable (String) -> Void)? = nil,
             onFinalTranscript: (@Sendable (String) -> Void)? = nil,
+            onListeningEnded: (@Sendable () -> Void)? = nil,
             onAudioLevel: (@Sendable (Float, Bool) -> Void)? = nil,
             onVADSuppressionChanged: (@Sendable (Bool) -> Void)? = nil,
             onError: (@Sendable (String) -> Void)? = nil
         ) {
             self.onPartialTranscript = onPartialTranscript
             self.onFinalTranscript = onFinalTranscript
+            self.onListeningEnded = onListeningEnded
             self.onAudioLevel = onAudioLevel
             self.onVADSuppressionChanged = onVADSuppressionChanged
             self.onError = onError
@@ -71,6 +74,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         var isMediaPlaying: Bool = false
         var lastMediaCheck: TimeInterval = 0
         var lastVoiceActivityAt: TimeInterval = 0
+        var utteranceStartedAt: TimeInterval = 0
         var latestTranscript: String = ""
         var vadThreshold: Float = 0.032
         var callbacks = Callbacks()
@@ -177,6 +181,11 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
     public func toggleListening() -> Bool {
         let activeNow = lock.withLock { state -> Bool in
             state.isToggleListening.toggle()
+            if state.isToggleListening {
+                let now = ProcessInfo.processInfo.systemUptime
+                state.utteranceStartedAt = now
+                state.lastVoiceActivityAt = now
+            }
             return state.isToggleListening
         }
         controlQueue.async { [weak self] in
@@ -188,6 +197,28 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             }
         }
         return activeNow
+    }
+
+    /// Explicitly stops current voice capture and immediately commits any captured speech.
+    public func commitAndStopListening() {
+        lock.withLock { state in
+            state.isToggleListening = false
+            state.isPushToTalkPressed = false
+        }
+        controlQueue.async { [weak self] in
+            self?.finishCurrentUtterance(commitTranscript: true)
+        }
+    }
+
+    /// Explicitly cancels current voice capture without sending any command and returns immediately.
+    public func cancelListening() {
+        lock.withLock { state in
+            state.isToggleListening = false
+            state.isPushToTalkPressed = false
+        }
+        controlQueue.async { [weak self] in
+            self?.finishCurrentUtterance(commitTranscript: false)
+        }
     }
 
     /// Starts the microphone engine and silence monitor so PTT, Toggle, and Auto-VAD are ready.
@@ -279,16 +310,18 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             }
 
             let activeByPTT = state.isPushToTalkPressed
-            let activeByToggle = (state.mode == .toggle && state.isToggleListening)
+            let activeByToggle = state.isToggleListening
             let vadAllowed = (state.mode == .autoVAD && !state.isMediaPlaying)
 
             var startVAD = false
-            if vadAllowed && rms >= state.vadThreshold {
-                state.lastVoiceActivityAt = now
-                if !state.isCapturingSpeech {
+            if rms >= state.vadThreshold {
+                if vadAllowed || activeByPTT || activeByToggle {
+                    state.lastVoiceActivityAt = now
+                }
+                if vadAllowed && !state.isCapturingSpeech {
                     startVAD = true
                 }
-            } else if activeByPTT || activeByToggle {
+            } else if activeByPTT {
                 state.lastVoiceActivityAt = now
             }
 
@@ -324,18 +357,35 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         if alreadyCapturing && recognitionRequest != nil { return }
 
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            let errCB = lock.withLock { $0.callbacks.onError }
+            let (errCB, endCB) = lock.withLock { state -> ((@Sendable (String) -> Void)?, (@Sendable () -> Void)?) in
+                state.isToggleListening = false
+                state.isCapturingSpeech = false
+                return (state.callbacks.onError, state.callbacks.onListeningEnded)
+            }
             if let errCB {
                 emitQueue.async {
                     errCB("Konuşma Tanıma izni gerekli (Ayarlar → İzin Sihirbazı).")
                 }
+            }
+            if let endCB {
+                emitQueue.async { endCB() }
             }
             return
         }
 
         let localeID = lock.withLock { $0.locale.rawValue }
         let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: localeID))
-        guard let recognizer, recognizer.isAvailable else { return }
+        guard let recognizer, recognizer.isAvailable else {
+            let endCB = lock.withLock { state -> (@Sendable () -> Void)? in
+                state.isToggleListening = false
+                state.isCapturingSpeech = false
+                return state.callbacks.onListeningEnded
+            }
+            if let endCB {
+                emitQueue.async { endCB() }
+            }
+            return
+        }
         self.speechRecognizer = recognizer
 
         recognitionTask?.cancel()
@@ -350,10 +400,12 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         let requestBox = SendableBox(value: request)
         activeRequestLock.withLock { $0 = requestBox }
 
+        let startedNow = ProcessInfo.processInfo.systemUptime
         lock.withLock { state in
             state.isCapturingSpeech = true
             state.latestTranscript = ""
-            state.lastVoiceActivityAt = ProcessInfo.processInfo.systemUptime
+            state.utteranceStartedAt = startedNow
+            state.lastVoiceActivityAt = startedNow
         }
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -361,9 +413,11 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             if let result {
                 let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isFinal = result.isFinal
+                let nowTick = ProcessInfo.processInfo.systemUptime
                 let partialCB = self.lock.withLock { state -> (@Sendable (String) -> Void)? in
-                    if !text.isEmpty {
+                    if !text.isEmpty && text != state.latestTranscript {
                         state.latestTranscript = text
+                        state.lastVoiceActivityAt = nowTick
                     }
                     return state.callbacks.onPartialTranscript
                 }
@@ -386,25 +440,38 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
 
     private func checkVADSilenceTimeout() {
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldCommit = lock.withLock { state -> Bool in
-            guard state.mode == .autoVAD,
-                  state.isCapturingSpeech,
-                  !state.isPushToTalkPressed else {
-                return false
+        let action = lock.withLock { state -> (finish: Bool, commit: Bool) in
+            guard state.isCapturingSpeech, !state.isPushToTalkPressed else {
+                return (false, false)
             }
-            // Commit utterance after 1.25 seconds of silence once at least one word was recognized.
+
             let silenceDuration = now - state.lastVoiceActivityAt
-            if !state.latestTranscript.isEmpty && silenceDuration >= 1.25 {
-                return true
+            let totalDuration = now - state.utteranceStartedAt
+
+            // 1. Toggle / HUD-button single-shot tap: auto-commit 1.6s after user stops talking, or cancel after 6.0s of silence.
+            if state.isToggleListening {
+                if !state.latestTranscript.isEmpty && silenceDuration >= 1.6 {
+                    return (true, true)
+                }
+                if state.latestTranscript.isEmpty && totalDuration >= 6.0 {
+                    return (true, false)
+                }
+                return (false, false)
             }
-            // Abort empty background trigger after 3 seconds.
-            if state.latestTranscript.isEmpty && silenceDuration >= 3.0 {
-                return true
+
+            // 2. Auto-VAD mode: commit 1.25s after user finishes speaking, or abort after 3.0s if empty.
+            if state.mode == .autoVAD {
+                if !state.latestTranscript.isEmpty && silenceDuration >= 1.25 {
+                    return (true, true)
+                }
+                if state.latestTranscript.isEmpty && silenceDuration >= 3.0 {
+                    return (true, false)
+                }
             }
-            return false
+            return (false, false)
         }
-        if shouldCommit {
-            finishCurrentUtterance(commitTranscript: true)
+        if action.finish {
+            finishCurrentUtterance(commitTranscript: action.commit)
         }
     }
 
@@ -415,15 +482,19 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         recognitionTask?.cancel()
         recognitionTask = nil
 
-        let (transcript, finalCB) = lock.withLock { state -> (String, (@Sendable (String) -> Void)?) in
+        let (wasCapturing, transcript, finalCB, endCB) = lock.withLock { state -> (Bool, String, (@Sendable (String) -> Void)?, (@Sendable () -> Void)?) in
+            let active = state.isCapturingSpeech || state.isToggleListening
             let captured = state.latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             state.isCapturingSpeech = false
+            state.isToggleListening = false
             state.latestTranscript = ""
-            return (captured, state.callbacks.onFinalTranscript)
+            return (active, captured, state.callbacks.onFinalTranscript, state.callbacks.onListeningEnded)
         }
 
         if commitTranscript && !transcript.isEmpty, let finalCB {
             emitQueue.async { finalCB(transcript) }
+        } else if wasCapturing, let endCB {
+            emitQueue.async { endCB() }
         }
     }
 

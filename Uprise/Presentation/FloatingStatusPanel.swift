@@ -13,6 +13,8 @@ public struct FloatingHUDActions: Sendable {
     public var onResumePaused: (@Sendable () -> Void)?
     public var onDismiss: (@Sendable () -> Void)?
     public var onToggleVoice: (@Sendable () -> Void)?
+    public var onStopAndSendVoice: (@Sendable () -> Void)?
+    public var onCancelVoice: (@Sendable () -> Void)?
     public var onToggleScreenWatch: (@Sendable () -> Void)?
     public var onOpenSettings: (@Sendable () -> Void)?
 
@@ -22,6 +24,8 @@ public struct FloatingHUDActions: Sendable {
         onResumePaused: (@Sendable () -> Void)? = nil,
         onDismiss: (@Sendable () -> Void)? = nil,
         onToggleVoice: (@Sendable () -> Void)? = nil,
+        onStopAndSendVoice: (@Sendable () -> Void)? = nil,
+        onCancelVoice: (@Sendable () -> Void)? = nil,
         onToggleScreenWatch: (@Sendable () -> Void)? = nil,
         onOpenSettings: (@Sendable () -> Void)? = nil
     ) {
@@ -30,28 +34,33 @@ public struct FloatingHUDActions: Sendable {
         self.onResumePaused = onResumePaused
         self.onDismiss = onDismiss
         self.onToggleVoice = onToggleVoice
+        self.onStopAndSendVoice = onStopAndSendVoice
+        self.onCancelVoice = onCancelVoice
         self.onToggleScreenWatch = onToggleScreenWatch
         self.onOpenSettings = onOpenSettings
     }
 }
 
-/// Live ambient telemetry displayed in the always-visible idle HUD pill.
+/// Live ambient telemetry displayed in the always-visible idle & listening HUD pill.
 public struct FloatingHUDTelemetry: Sendable, Equatable {
     public var isScreenWatching: Bool
     public var watchedFrameCount: Int
     public var backendLabel: String
     public var alwaysShowIdlePill: Bool
+    public var liveTranscript: String
 
     public init(
         isScreenWatching: Bool = false,
         watchedFrameCount: Int = 0,
         backendLabel: String = "Antigravity Pro",
-        alwaysShowIdlePill: Bool = true
+        alwaysShowIdlePill: Bool = true,
+        liveTranscript: String = ""
     ) {
         self.isScreenWatching = isScreenWatching
         self.watchedFrameCount = watchedFrameCount
         self.backendLabel = backendLabel
         self.alwaysShowIdlePill = alwaysShowIdlePill
+        self.liveTranscript = liveTranscript
     }
 }
 
@@ -183,23 +192,61 @@ private struct FloatingHUDContentView: View {
             }
 
         case .listening(let level):
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 Circle()
                     .fill(Color.cyan)
                     .frame(width: 9, height: 9)
-                Text("Dinleniyor...")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                GeometryReader { geo in
-                    Capsule()
-                        .fill(Color.white.opacity(0.18))
-                        .overlay(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.cyan)
-                                .frame(width: max(8, geo.size.width * CGFloat(min(1, max(0.08, level)))))
-                        }
+
+                if viewModel.telemetry.liveTranscript.isEmpty {
+                    Text("Dinleniyor...")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(Color.white.opacity(0.18))
+                            .overlay(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.cyan)
+                                    .frame(width: max(8, geo.size.width * CGFloat(min(1, max(0.08, level)))))
+                            }
+                    }
+                    .frame(width: 64, height: 6)
+                } else {
+                    Text("🎙️ \(viewModel.telemetry.liveTranscript)")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.head)
                 }
-                .frame(width: 78, height: 6)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    viewModel.actions.onStopAndSendVoice?()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(viewModel.telemetry.liveTranscript.isEmpty ? "Bitir" : "Gönder")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(.cyan)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.cyan.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Dinlemeyi bitir ve gönder")
+
+                Button {
+                    viewModel.actions.onCancelVoice?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+                .help("İptal et ve çık")
             }
 
         case .shortStatus(let text):
@@ -475,11 +522,12 @@ public final class FloatingStatusPanel: NSPanel {
         }
 
         let expanded = state.requiresExpandedInteractiveCard
-        // Compact transient statuses & listening pass clicks through; idle pill micro-buttons & expanded cards accept clicks without stealing focus.
+        // Idle & listening pills keep micro-buttons clickable (without stealing focus thanks to .nonactivatingPanel);
+        // transient agent progress statuses pass clicks straight through.
         switch state {
-        case .idle:
+        case .idle, .listening:
             self.ignoresMouseEvents = false
-        case .listening, .projectProgress:
+        case .projectProgress:
             self.ignoresMouseEvents = true
         case .shortStatus:
             self.ignoresMouseEvents = !expanded
@@ -492,7 +540,10 @@ public final class FloatingStatusPanel: NSPanel {
         case .idle:
             targetSize = CGSize(width: 310, height: 38)
         case .listening:
-            targetSize = CGSize(width: 265, height: 40)
+            let transcriptW = viewModel.telemetry.liveTranscript.isEmpty
+                ? 310
+                : min(520, max(320, CGFloat(viewModel.telemetry.liveTranscript.count) * 7.6 + 150))
+            targetSize = CGSize(width: transcriptW, height: 40)
         case .shortStatus(let txt) where !expanded:
             let estimatedW = min(560, max(230, CGFloat(txt.count) * 7.8 + 82))
             targetSize = CGSize(width: estimatedW, height: 40)
@@ -515,13 +566,17 @@ public final class FloatingStatusPanel: NSPanel {
             alphaValue = 1.0
             orderFrontRegardless()
         } else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                self.animator().setFrame(targetFrame, display: true)
-                self.animator().alphaValue = 1.0
+            let needsResize = abs(frame.width - targetFrame.width) > 8
+                || abs(frame.height - targetFrame.height) > 2
+            if needsResize {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    self.animator().setFrame(targetFrame, display: true)
+                    self.animator().alphaValue = 1.0
+                }
+                hostingView.frame = NSRect(origin: .zero, size: targetSize)
             }
-            hostingView.frame = NSRect(origin: .zero, size: targetSize)
         }
 
         // Return ephemeral short status pills gracefully to idle pill after 6 seconds (never auto-hide cards/approvals/pauses).

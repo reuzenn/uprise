@@ -267,6 +267,16 @@ public final class SessionCoordinator: ObservableObject {
                     self?.toggleVoiceFromHUD()
                 }
             },
+            onStopAndSendVoice: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.stopAndSendVoiceListening()
+                }
+            },
+            onCancelVoice: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.cancelVoiceListening()
+                }
+            },
             onToggleScreenWatch: { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.toggleScreenWatching()
@@ -345,20 +355,35 @@ public final class SessionCoordinator: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.liveVoiceTranscript = partial
-                        self.hudBridge.publish(.shortStatus("🎙️ \(partial)"))
+                        self.pushHUDTelemetry()
+                        // Keep HUD in `.listening` state so Stop/Send & Cancel buttons remain clickable!
+                        self.hudBridge.publish(.listening(level: 0.45))
                     }
                 },
                 onFinalTranscript: { [weak self] transcript in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.liveVoiceTranscript = ""
+                        self.isToggleMicListening = false
+                        self.pushHUDTelemetry()
                         self.submitTextCommand(transcript)
+                    }
+                },
+                onListeningEnded: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.liveVoiceTranscript = ""
+                        self.isToggleMicListening = false
+                        self.pushHUDTelemetry()
+                        if !self.isTaskRunning {
+                            self.hudBridge.publish(.idle)
+                        }
                     }
                 },
                 onAudioLevel: { [weak self] level, active in
                     guard active else { return }
                     Task { @MainActor [weak self] in
-                        guard let self, self.liveVoiceTranscript.isEmpty else { return }
+                        guard let self else { return }
                         self.hudBridge.publish(.listening(level: level))
                     }
                 },
@@ -369,7 +394,11 @@ public final class SessionCoordinator: ObservableObject {
                 },
                 onError: { [weak self] errMsg in
                     Task { @MainActor [weak self] in
-                        self?.hudBridge.publish(.shortStatus(errMsg))
+                        guard let self else { return }
+                        self.liveVoiceTranscript = ""
+                        self.isToggleMicListening = false
+                        self.pushHUDTelemetry()
+                        self.hudBridge.publish(.shortStatus(errMsg))
                     }
                 }
             )
@@ -527,10 +556,56 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func toggleVoiceFromHUD() {
-        if voiceInputMode != .toggle {
-            voiceInputMode = .toggle
+        // Trigger single-shot voice capture without permanently overriding the user's preferred VoiceInputMode!
+        if !isMicRunning {
+            reconfigureVoicePipeline()
         }
-        toggleMicrophone()
+        guard isMicRunning else {
+            hudBridge.publish(.shortStatus("Mikrofon veya Konuşma Tanıma izni gerekli"))
+            return
+        }
+        if aiBackendMode == .geminiLiveAPI {
+            isToggleMicListening = micStreamer.toggleListening()
+        } else {
+            isToggleMicListening = voiceRecognizer.toggleListening()
+        }
+        if isToggleMicListening {
+            liveVoiceTranscript = ""
+            pushHUDTelemetry()
+            hudBridge.publish(.listening(level: 0.15))
+        } else {
+            liveVoiceTranscript = ""
+            pushHUDTelemetry()
+            if !isTaskRunning {
+                hudBridge.publish(.idle)
+            }
+        }
+    }
+
+    public func stopAndSendVoiceListening() {
+        if aiBackendMode == .geminiLiveAPI {
+            micStreamer.setToggleActive(false)
+            isToggleMicListening = false
+            if !isTaskRunning {
+                hudBridge.publish(.idle)
+            }
+        } else {
+            voiceRecognizer.commitAndStopListening()
+        }
+    }
+
+    public func cancelVoiceListening() {
+        liveVoiceTranscript = ""
+        isToggleMicListening = false
+        pushHUDTelemetry()
+        if aiBackendMode == .geminiLiveAPI {
+            micStreamer.setToggleActive(false)
+        } else {
+            voiceRecognizer.cancelListening()
+        }
+        if !isTaskRunning {
+            hudBridge.publish(.idle)
+        }
     }
 
     private func pushHUDTelemetry() {
@@ -539,7 +614,8 @@ public final class SessionCoordinator: ObservableObject {
                 isScreenWatching: isScreenWatching,
                 watchedFrameCount: watchedFrameCount,
                 backendLabel: aiBackendMode.rawValue,
-                alwaysShowIdlePill: keepHUDAlwaysVisible
+                alwaysShowIdlePill: keepHUDAlwaysVisible,
+                liveTranscript: liveVoiceTranscript
             )
         )
     }
