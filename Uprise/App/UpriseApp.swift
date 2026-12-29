@@ -28,7 +28,7 @@ struct UpriseMain {
                 let ks = KillSwitchTap()
                 let streamer = ScreenStreamer()
                 let zoomer = RegionZoomer(screenStreamer: streamer)
-                let gate = SafetyGate(profile: .normal)
+                let gate = SafetyGate(profile: .normal, headlessFailClosed: true)
                 let synth = InputSynthesizer(killSwitch: ks, tokenVerifier: gate)
                 let ax = AccessibilityInspector()
                 let nav = SystemNavigator(inputSynthesizer: synth)

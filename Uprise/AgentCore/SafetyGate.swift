@@ -71,15 +71,18 @@ public final class SafetyGate: DestructiveApprovalTokenVerifier, @unchecked Send
     }
 
     public let destructiveGuard: DestructiveGuard
+    public let headlessFailClosed: Bool
     private let hudBridge: HUDStateBridge?
     private let lock: OSAllocatedUnfairLock<SharedState>
 
     public init(
         profile: ExecutionProfile = .normal,
         destructiveGuard: DestructiveGuard = DestructiveGuard(),
-        hudBridge: HUDStateBridge? = nil
+        hudBridge: HUDStateBridge? = nil,
+        headlessFailClosed: Bool = false
     ) {
         self.destructiveGuard = destructiveGuard
+        self.headlessFailClosed = headlessFailClosed
         self.hudBridge = hudBridge
         self.lock = OSAllocatedUnfairLock(initialState: SharedState(profile: profile))
     }
@@ -363,6 +366,14 @@ public final class SafetyGate: DestructiveApprovalTokenVerifier, @unchecked Send
     }
 
     private func requestUserApproval(_ request: ApprovalRequest) async -> ApprovalDecision {
+        // In headless --mcp-stdio subprocesses with no interactive HUD window, fail closed immediately
+        // instead of suspending forever waiting for a UI click.
+        if headlessFailClosed {
+            return ApprovalDecision(
+                approved: false,
+                reason: "Kırılmaz Silme Kilidi: '\(request.title)' işlemi headless MCP kanalında açık kullanıcı onayı olmadan engellendi."
+            )
+        }
         hudBridge?.publish(.awaitingApproval(request))
         return await withCheckedContinuation { continuation in
             lock.withLock { state in

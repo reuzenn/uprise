@@ -166,6 +166,7 @@ public final class SessionCoordinator: ObservableObject {
 
     private var executionLoop: ExecutionLoop?
     private var activeTask: Task<Void, Never>?
+    private var activeRunID: UUID = UUID()
     private var floatingPanel: FloatingStatusPanel?
     private var annotationWindow: AnnotationCanvasWindow?
     private var onOpenSettingsRequest: (@MainActor () -> Void)?
@@ -833,6 +834,9 @@ public final class SessionCoordinator: ObservableObject {
     private func runWithAntigravityPro(prompt: String) {
         activeTask?.cancel()
         antigravityBridge.cancelRunningTurn()
+        let runID = UUID()
+        activeRunID = runID
+
         killSwitch.clearHalt()
         killSwitch.setAgentActive(true)
         isTaskRunning = true
@@ -860,9 +864,19 @@ public final class SessionCoordinator: ObservableObject {
             guard let self else { return }
             defer {
                 Task { @MainActor [weak self] in
-                    self?.killSwitch.setAgentActive(false)
-                    self?.powerManager.release()
-                    self?.isTaskRunning = false
+                    guard let self, self.activeRunID == runID else { return }
+                    self.killSwitch.setAgentActive(false)
+                    self.powerManager.release()
+                    self.isTaskRunning = false
+                }
+            }
+
+            // Hardcoded Swift Deletion Pre-Check even in Antigravity Pro Turbo Mode!
+            if case .blocked(let violation) = self.safetyGate.destructiveGuard.inspectShellCommand(prompt, workingDirectory: workDir.isEmpty ? nil : workDir) {
+                let decision = await self.safetyGate.authorizeShellCommand(violation.rawCommandOrAction, workingDirectory: workDir.isEmpty ? nil : workDir)
+                guard decision.approved else {
+                    self.lastStatusSummary = "Silme kilidi ile iptal edildi"
+                    return
                 }
             }
 
@@ -881,27 +895,34 @@ public final class SessionCoordinator: ObservableObject {
                     workspaceDirectory: workDir.isEmpty ? nil : workDir,
                     screenshotPath: screenshotPath,
                     accessibilitySummary: axSummary,
-                    onStatusUpdate: { status in
-                        let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
-                        if !alreadyHasText {
-                            hud.publish(.shortStatus(status))
+                    onStatusUpdate: { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeRunID == runID else { return }
+                            let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
+                            if !alreadyHasText {
+                                hud.publish(.shortStatus(status))
+                            }
                         }
                     },
-                    onTextDelta: { delta in
-                        let current = streamedAccumulator.withLock { acc -> String in
-                            acc += delta
-                            return acc
-                        }
-                        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        if trimmed.count <= 120 && !trimmed.contains("\n") {
-                            hud.publish(.shortStatus(trimmed))
-                        } else {
-                            hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmed))
+                    onTextDelta: { [weak self] delta in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeRunID == runID else { return }
+                            let current = streamedAccumulator.withLock { acc -> String in
+                                acc += delta
+                                return acc
+                            }
+                            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            if trimmed.count <= 120 && !trimmed.contains("\n") {
+                                hud.publish(.shortStatus(trimmed))
+                            } else {
+                                hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmed))
+                            }
                         }
                     }
                 )
 
+                guard self.activeRunID == runID else { return }
                 let trimmedFinal = finalResponse.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmedFinal.count <= 120 && !trimmedFinal.contains("\n") {
                     hud.publish(.shortStatus(trimmedFinal))
@@ -909,7 +930,11 @@ public final class SessionCoordinator: ObservableObject {
                     hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmedFinal))
                 }
                 self.lastStatusSummary = "Tamamlandı (\(modelTag))"
+            } catch is CancellationError {
+                // Intentional cancellation (new prompt or Double-Esc Kill Switch) — do NOT show an error card!
+                return
             } catch {
+                guard self.activeRunID == runID else { return }
                 self.lastStatusSummary = "Hata: \(error.localizedDescription)"
                 hud.publish(.longNote(title: "Antigravity Bağlantı Hatası", markdown: error.localizedDescription))
             }

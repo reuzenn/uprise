@@ -155,6 +155,7 @@ public final class HUDStateBridge: @unchecked Sendable {
     public static let defaultSocketPath = "/tmp/uprise_hud.sock"
     public static let stateNotificationName = Notification.Name("com.uprise.hud.stateChanged")
     public static let dynaMacHeartbeatNotificationName = Notification.Name("com.dynamac.hud.heartbeat")
+    public static let overlayNotificationName = Notification.Name("com.uprise.overlay.draw")
 
     private struct SharedState: Sendable {
         var currentState: UpriseHUDState = .idle
@@ -172,6 +173,7 @@ public final class HUDStateBridge: @unchecked Sendable {
     private let encoder: JSONEncoder
     private var acceptThread: Thread?
     private var heartbeatObserver: NSObjectProtocol?
+    private var overlayObserver: NSObjectProtocol?
 
     public init(socketPath: String = HUDStateBridge.defaultSocketPath) {
         self.socketPath = socketPath
@@ -225,6 +227,22 @@ public final class HUDStateBridge: @unchecked Sendable {
             listener?(state, false)
         }
 
+        // Subscribe to cross-process overlay drawing commands (e.g. from Uprise --mcp-stdio subprocess).
+        overlayObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.overlayNotificationName,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self,
+                  let payload = notification.userInfo?["payload"] as? String,
+                  let data = payload.data(using: .utf8),
+                  let cmd = try? JSONDecoder().decode(OverlayDrawingCommand.self, from: data) else {
+                return
+            }
+            let listener = self.lock.withLock { $0.overlayListener }
+            listener?(cmd)
+        }
+
         // Prepare AF_UNIX stream socket.
         unlink(socketPath)
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -276,6 +294,10 @@ public final class HUDStateBridge: @unchecked Sendable {
         if let observer = heartbeatObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             heartbeatObserver = nil
+        }
+        if let observer = overlayObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            overlayObserver = nil
         }
 
         let (serverFD, clientFDs) = lock.withLock { state -> (Int32, [Int32]) in
@@ -331,10 +353,21 @@ public final class HUDStateBridge: @unchecked Sendable {
         }
     }
 
-    /// Publishes an overlay drawing command to the full-screen AnnotationCanvasWindow.
+    /// Publishes an overlay drawing command to the full-screen AnnotationCanvasWindow
+    /// (and broadcasts via DistributedNotificationCenter when called from headless `--mcp-stdio`).
     public func publishOverlay(_ command: OverlayDrawingCommand) {
         let listener = lock.withLock { $0.overlayListener }
-        listener?(command)
+        if let listener {
+            listener(command)
+        } else if let data = try? encoder.encode(command),
+                  let payload = String(data: data, encoding: .utf8) {
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.overlayNotificationName,
+                object: nil,
+                userInfo: ["payload": payload],
+                deliverImmediately: true
+            )
+        }
     }
 
     // MARK: - Private Socket I/O

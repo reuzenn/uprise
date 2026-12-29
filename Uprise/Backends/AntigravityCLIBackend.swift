@@ -113,6 +113,7 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
     private struct SharedState: @unchecked Sendable {
         var activeConversationID: String?
         var runningProcess: Process?
+        var cancelledPIDs: Set<Int32> = []
         var preferredModel: String = "Gemini Helium (Low)"
     }
 
@@ -139,11 +140,14 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         lock.withLock { $0.activeConversationID }
     }
 
-    /// Terminates any in-flight Antigravity CLI turn (called on Double-Esc Kill Switch).
+    /// Terminates any in-flight Antigravity CLI turn cleanly (called on Double-Esc Kill Switch or new prompt).
     public func cancelRunningTurn() {
         let proc = lock.withLock { state -> Process? in
             let p = state.runningProcess
             state.runningProcess = nil
+            if let p {
+                state.cancelledPIDs.insert(p.processIdentifier)
+            }
             return p
         }
         if let proc, proc.isRunning {
@@ -247,7 +251,11 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
 
         var args: [String] = [
             "-p", fullPrompt,
-            "--output-format", "stream-json"
+            "--output-format", "stream-json",
+            // Headless `-p` print mode has no interactive TTY to approve MCP tool calls (e.g. `uprise_open_app`,
+            // `uprise_click`, `uprise_capture_screen`), so without this flag `agy` auto-denies every MCP call.
+            // Destructive actions remain hard-blocked by Uprise's Swift DestructiveGuard + SafetyGate.
+            "--dangerously-skip-permissions"
         ]
         if let convID, !convID.isEmpty {
             args.append(contentsOf: ["--conversation", convID])
@@ -319,10 +327,16 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
 
             process.terminationHandler = { [weak self] proc in
                 outPipe.fileHandleForReading.readabilityHandler = nil
-                self?.lock.withLock { state in
+                let wasIntentionallyCancelled = self?.lock.withLock { state -> Bool in
                     if state.runningProcess === proc {
                         state.runningProcess = nil
                     }
+                    return state.cancelledPIDs.remove(proc.processIdentifier) != nil
+                } ?? false
+
+                if wasIntentionallyCancelled || (proc.terminationReason == .uncaughtSignal && proc.terminationStatus == SIGTERM) {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
 
                 let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
