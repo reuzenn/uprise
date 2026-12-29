@@ -161,9 +161,9 @@ public final class MicStreamer: @unchecked Sendable {
         var isToggleActive: Bool = false
         var isMediaPlaying: Bool = false
         var isRunning: Bool = false
-        var vadThreshold: Float = 0.028
+        var vadThreshold: Float = 0.022
         var vadHoldUntil: TimeInterval = 0
-        var lastMediaCheck: TimeInterval = 0
+        var lastLevelEmitAt: TimeInterval = 0
         var callbacks = Callbacks()
     }
 
@@ -172,6 +172,7 @@ public final class MicStreamer: @unchecked Sendable {
     private let controlQueue = DispatchQueue(label: "com.uprise.micstreamer.control", qos: .userInitiated)
     private let callbackQueue = DispatchQueue(label: "com.uprise.micstreamer.emit", qos: .userInteractive)
     private var audioEngine: AVAudioEngine?
+    private var mediaPollTimer: DispatchSourceTimer?
 
     public static let targetSampleRate: Double = 16_000.0
 
@@ -242,6 +243,9 @@ public final class MicStreamer: @unchecked Sendable {
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode
             let inputFormat = inputNode.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                throw MicStreamError.invalidAudioFormat
+            }
 
             guard let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
@@ -265,11 +269,22 @@ public final class MicStreamer: @unchecked Sendable {
             try engine.start()
             self.audioEngine = engine
             lock.withLock { $0.isRunning = true }
+
+            // Poll CoreAudio HAL on background controlQueue (NEVER on realtime AVAudioEngine tap thread!).
+            let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+            timer.schedule(deadline: .now() + 0.6, repeating: 0.6)
+            timer.setEventHandler { [weak self] in
+                self?.pollSystemMediaPlaybackOffAudioThread()
+            }
+            timer.resume()
+            self.mediaPollTimer = timer
         }
     }
 
     public func stop() {
         controlQueue.sync {
+            mediaPollTimer?.cancel()
+            mediaPollTimer = nil
             if let engine = self.audioEngine {
                 engine.inputNode.removeTap(onBus: 0)
                 engine.stop()
@@ -283,6 +298,22 @@ public final class MicStreamer: @unchecked Sendable {
         }
     }
 
+    // MARK: - Background CoreAudio Playback Monitor (Off Audio Thread)
+
+    private func pollSystemMediaPlaybackOffAudioThread() {
+        let shouldCheck = lock.withLock { $0.isRunning && $0.mode == .autoVAD }
+        guard shouldCheck else { return }
+        let playing = playbackDetector.isAnyOutputDevicePlayingAudio()
+        let change = lock.withLock { state -> (Bool?, (@Sendable (Bool) -> Void)?) in
+            guard playing != state.isMediaPlaying else { return (nil, nil) }
+            state.isMediaPlaying = playing
+            return (playing, state.callbacks.onVADSuppressionChanged)
+        }
+        if let suppressed = change.0, let onSupp = change.1 {
+            callbackQueue.async { onSupp(suppressed) }
+        }
+    }
+
     // MARK: - Audio Tap Processing
 
     private func processInputBuffer(
@@ -293,30 +324,11 @@ public final class MicStreamer: @unchecked Sendable {
         let rmsLevel = computeNormalizedRMS(buffer: inputBuffer)
         let now = ProcessInfo.processInfo.systemUptime
 
-        // Refresh CoreAudio playback state at most every 400 ms to avoid HAL overhead on audio thread.
-        let needsMediaCheck = lock.withLock { state -> Bool in
-            guard state.mode == .autoVAD else { return false }
-            return (now - state.lastMediaCheck) >= 0.40
-        }
-
-        let mediaPlayingNow: Bool? = needsMediaCheck
-            ? playbackDetector.isAnyOutputDevicePlayingAudio()
-            : nil
-
         let decision = lock.withLock { state -> (
             shouldTransmit: Bool,
-            suppressionChanged: Bool?,
+            shouldEmitLevel: Bool,
             callbacks: Callbacks
         ) in
-            var suppressionEvent: Bool?
-            if let playing = mediaPlayingNow {
-                state.lastMediaCheck = now
-                if playing != state.isMediaPlaying {
-                    state.isMediaPlaying = playing
-                    suppressionEvent = playing
-                }
-            }
-
             let shouldSend: Bool
             switch state.mode {
             case .pushToTalk:
@@ -338,14 +350,14 @@ public final class MicStreamer: @unchecked Sendable {
                 }
             }
 
-            return (shouldSend, suppressionEvent, state.callbacks)
+            let emitLevel = (now - state.lastLevelEmitAt) >= 0.08
+            if emitLevel {
+                state.lastLevelEmitAt = now
+            }
+            return (shouldSend, emitLevel, state.callbacks)
         }
 
-        if let suppressed = decision.suppressionChanged, let onSupp = decision.callbacks.onVADSuppressionChanged {
-            callbackQueue.async { onSupp(suppressed) }
-        }
-
-        if let onLevel = decision.callbacks.onAudioLevel {
+        if decision.shouldEmitLevel, let onLevel = decision.callbacks.onAudioLevel {
             let level = rmsLevel
             let transmitting = decision.shouldTransmit
             callbackQueue.async { onLevel(level, transmitting) }
@@ -367,18 +379,26 @@ public final class MicStreamer: @unchecked Sendable {
     }
 
     private func computeNormalizedRMS(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return 0 }
 
         var sumSquares: Float = 0
-        for i in 0..<frameCount {
-            let sample = channelData[i]
-            sumSquares += sample * sample
+        if let channelData = buffer.floatChannelData?[0] {
+            for i in 0..<frameCount {
+                let sample = channelData[i]
+                sumSquares += sample * sample
+            }
+        } else if let int16Data = buffer.int16ChannelData?[0] {
+            let norm: Float = 1.0 / 32768.0
+            for i in 0..<frameCount {
+                let sample = Float(int16Data[i]) * norm
+                sumSquares += sample * sample
+            }
+        } else {
+            return 0
         }
         let rms = sqrt(sumSquares / Float(frameCount))
-        // Scale gently into 0.0...1.0 for UI meter & VAD threshold.
-        return min(1.0, rms * 3.5)
+        return min(1.0, rms * 6.0)
     }
 
     private func convertTo16kHzInt16PCM(

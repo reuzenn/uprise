@@ -70,6 +70,7 @@ public struct LocalAntigravityStatus: Sendable, Equatable {
 /// Parsed NDJSON event emitted by `agy -p ... --output-format stream-json`.
 public enum AntigravityStreamEvent: Sendable, Equatable {
     case initialized(conversationID: String, model: String?)
+    case statusUpdate(String)
     case textDelta(String)
     case completed(conversationID: String, response: String)
     case failed(String)
@@ -95,10 +96,13 @@ public enum AntigravityBridgeError: Error, LocalizedError, Sendable {
 /// Zero-API-key bridge connecting Uprise directly to the user's signed-in local Antigravity Pro account
 /// (`~/.gemini/bin/agy`), Antigravity App, or Antigravity IDE.
 public final class AntigravityBridgeClient: @unchecked Sendable {
+    public static let fastQuickModeModel = "Gemini Helium (Low)"
+
     public static let presetModels: [String] = [
-        "Varsayılan (Antigravity Pro)",
+        "Gemini Helium (Low)",
         "Gemini Helium (Medium)",
         "Gemini Helium (High)",
+        "Varsayılan (Antigravity Pro)",
         "Gemini Neon (High)",
         "Gemini Neon (XHigh)",
         "Gemini Carbon (High)",
@@ -109,12 +113,19 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
     private struct SharedState: @unchecked Sendable {
         var activeConversationID: String?
         var runningProcess: Process?
-        var preferredModel: String = "Varsayılan (Antigravity Pro)"
+        var preferredModel: String = "Gemini Helium (Low)"
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: SharedState())
 
     public init() {}
+
+    /// Pre-warms the shared local Antigravity CLI server (`agy server start`) in the background
+    /// so every voice/text turn avoids cold-start latency and answers in ~1–2 seconds.
+    public static func warmUpSharedServer() async {
+        guard let cliPath = locateAntigravityCLI() else { return }
+        _ = try? await runSimpleCLI(executable: cliPath, arguments: ["server", "start"])
+    }
 
     public func setPreferredModel(_ model: String) {
         lock.withLock { $0.preferredModel = model }
@@ -197,38 +208,42 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
 
     /// Executes a user voice or text prompt directly on the user's signed-in Antigravity Pro account
     /// using `agy -p --output-format stream-json` — ZERO API KEY REQUIRED!
+    /// Uses fast `Gemini Helium (Low)` automatically for Quick Mode requests when `overrideModel` is supplied.
     public func runPrompt(
         _ prompt: String,
         profile: ExecutionProfile,
+        overrideModel: String? = nil,
         workspaceDirectory: String? = nil,
         screenshotPath: String? = nil,
         accessibilitySummary: String? = nil,
+        onStatusUpdate: (@Sendable (String) -> Void)? = nil,
         onTextDelta: @escaping @Sendable (String) -> Void
     ) async throws -> String {
         guard let cliPath = Self.locateAntigravityCLI() else {
             throw AntigravityBridgeError.cliNotFound
         }
 
-        // Compose rich context prompt if screen/AX info was captured (read-only).
+        // Compose compact, token-light context prompt for fast Time-To-First-Token.
         var fullPrompt = prompt
         var contextHints: [String] = []
         if let shot = screenshotPath, !shot.isEmpty {
-            contextHints.append("Güncel ekran görüntüsü dosyası: \(shot)")
+            contextHints.append("Ekran: \(shot)")
         }
         if let ax = accessibilitySummary, !ax.isEmpty {
-            contextHints.append("Ön plan pencere özeti:\n\(ax.prefix(1200))")
+            contextHints.append("Aktif pencere:\n\(ax.prefix(500))")
         }
         if !contextHints.isEmpty {
             fullPrompt = """
             \(prompt)
 
-            [Uprise Canlı Ekran Bağlamı]
+            [Uprise Bağlam]
             \(contextHints.joined(separator: "\n"))
-            (Not: Uprise sesli yanıt vermez; kısa, net Türkçe yanıt üret. Gerekirse bağlı `uprise` MCP araçlarını kullanarak ekranı görebilir ve kontrol edebilirsin.)
+            (Kısa ve net Türkçe yanıt ver; gerekirse `uprise` MCP araçlarını kullan.)
             """
         }
 
         let (convID, preferredModel) = lock.withLock { ($0.activeConversationID, $0.preferredModel) }
+        let selectedModel = overrideModel ?? preferredModel
 
         var args: [String] = [
             "-p", fullPrompt,
@@ -237,8 +252,8 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
         if let convID, !convID.isEmpty {
             args.append(contentsOf: ["--conversation", convID])
         }
-        if !preferredModel.isEmpty && !preferredModel.hasPrefix("Varsayılan") {
-            args.append(contentsOf: ["--model", preferredModel])
+        if !selectedModel.isEmpty && !selectedModel.hasPrefix("Varsayılan") {
+            args.append(contentsOf: ["--model", selectedModel])
         }
         if profile == .turbo {
             args.append(contentsOf: ["--mode", "auto"])
@@ -286,6 +301,8 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
                         if !cid.isEmpty {
                             self?.lock.withLock { $0.activeConversationID = cid }
                         }
+                    case .statusUpdate(let status):
+                        onStatusUpdate?(status)
                     case .textDelta(let delta):
                         parserState.withLock { $0.streamedText += delta }
                         onTextDelta(delta)
@@ -380,6 +397,14 @@ public final class AntigravityBridgeClient: @unchecked Sendable {
             guard let update = json["step_update"] as? [String: Any] else { return nil }
             if let delta = update["text_delta"] as? String, !delta.isEmpty {
                 return .textDelta(delta)
+            }
+            if let stepType = update["step_type"] as? String {
+                if stepType.contains("tool") || stepType.contains("mcp") || stepType.contains("command") {
+                    return .statusUpdate("⚡ Araç çalıştırılıyor...")
+                }
+                if stepType.contains("think") {
+                    return .statusUpdate("⚡ Düşünüyor...")
+                }
             }
             return nil
 

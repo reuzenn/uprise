@@ -265,9 +265,10 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             }
 
             let timer = DispatchSource.makeTimerSource(queue: controlQueue)
-            timer.schedule(deadline: .now() + 0.35, repeating: 0.35)
+            timer.schedule(deadline: .now() + 0.30, repeating: 0.30)
             timer.setEventHandler { [weak self] in
                 self?.checkVADSilenceTimeout()
+                self?.pollSystemMediaPlaybackOffAudioThread()
             }
             timer.resume()
             self.silenceCheckTimer = timer
@@ -294,35 +295,38 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         }
     }
 
+    // MARK: - Background CoreAudio Media Check (Off Realtime Audio Thread)
+
+    private func pollSystemMediaPlaybackOffAudioThread() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldCheck = lock.withLock { state -> Bool in
+            state.isRunning && state.mode == .autoVAD && (now - state.lastMediaCheck) >= 0.60
+        }
+        guard shouldCheck else { return }
+        let playing = playbackDetector.isAnyOutputDevicePlayingAudio()
+        let change = lock.withLock { state -> (Bool?, (@Sendable (Bool) -> Void)?) in
+            state.lastMediaCheck = now
+            guard playing != state.isMediaPlaying else { return (nil, nil) }
+            state.isMediaPlaying = playing
+            return (playing, state.callbacks.onVADSuppressionChanged)
+        }
+        if let suppressed = change.0, let cb = change.1 {
+            emitQueue.async { cb(suppressed) }
+        }
+    }
+
     // MARK: - Private Audio & Recognition Pipeline
 
     private func handleAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let rms = computeNormalizedRMS(buffer: buffer)
         let now = ProcessInfo.processInfo.systemUptime
 
-        let needsMediaCheck = lock.withLock { state -> Bool in
-            state.mode == .autoVAD && (now - state.lastMediaCheck) >= 0.45
-        }
-        let mediaPlayingNow: Bool? = needsMediaCheck
-            ? playbackDetector.isAnyOutputDevicePlayingAudio()
-            : nil
-
         let decision = lock.withLock { state -> (
             shouldFeedSpeech: Bool,
             shouldStartVADUtterance: Bool,
             shouldEmitLevel: Bool,
-            suppressionChanged: Bool?,
             callbacks: Callbacks
         ) in
-            var suppressionEvent: Bool?
-            if let playing = mediaPlayingNow {
-                state.lastMediaCheck = now
-                if playing != state.isMediaPlaying {
-                    state.isMediaPlaying = playing
-                    suppressionEvent = playing
-                }
-            }
-
             let activeByPTT = state.isPushToTalkPressed
             let activeByToggle = state.isToggleListening
             let vadAllowed = (state.mode == .autoVAD && !state.isMediaPlaying)
@@ -344,11 +348,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             if emitLevel {
                 state.lastLevelEmitAt = now
             }
-            return (feed, startVAD, emitLevel, suppressionEvent, state.callbacks)
-        }
-
-        if let suppressed = decision.suppressionChanged, let cb = decision.callbacks.onVADSuppressionChanged {
-            emitQueue.async { cb(suppressed) }
+            return (feed, startVAD, emitLevel, state.callbacks)
         }
 
         if decision.shouldEmitLevel, let onLevel = decision.callbacks.onAudioLevel {
@@ -496,23 +496,23 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
             let silenceDuration = now - state.lastVoiceActivityAt
             let totalDuration = now - state.utteranceStartedAt
 
-            // 1. Toggle / HUD-button single-shot tap: auto-commit 1.6s after user stops talking, or cancel after 6.0s of silence.
+            // 1. Toggle / HUD-button single-shot tap: snappy 0.95s end-of-speech commit, or cancel after 5.5s if nothing spoken.
             if state.isToggleListening {
-                if !state.latestTranscript.isEmpty && silenceDuration >= 1.6 {
+                if !state.latestTranscript.isEmpty && silenceDuration >= 0.95 {
                     return (true, true)
                 }
-                if state.latestTranscript.isEmpty && totalDuration >= 6.0 {
+                if state.latestTranscript.isEmpty && totalDuration >= 5.5 {
                     return (true, false)
                 }
                 return (false, false)
             }
 
-            // 2. Auto-VAD mode: commit 1.25s after user finishes speaking, or abort after 3.0s if empty.
+            // 2. Auto-VAD mode: snappy 0.95s commit after user finishes speaking, or abort after 2.8s if empty.
             if state.mode == .autoVAD {
-                if !state.latestTranscript.isEmpty && silenceDuration >= 1.25 {
+                if !state.latestTranscript.isEmpty && silenceDuration >= 0.95 {
                     return (true, true)
                 }
-                if state.latestTranscript.isEmpty && silenceDuration >= 3.0 {
+                if state.latestTranscript.isEmpty && silenceDuration >= 2.8 {
                     return (true, false)
                 }
             }

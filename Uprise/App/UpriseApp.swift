@@ -406,11 +406,13 @@ private struct UpriseSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Picker("Antigravity Modeli", selection: $coordinator.antigravityModelName) {
+                    Picker("Proje Modu Modeli", selection: $coordinator.antigravityModelName) {
                         ForEach(AntigravityBridgeClient.presetModels, id: \.self) { m in
                             Text(m).tag(m)
                         }
                     }
+
+                    Toggle("Hızlı işlerde otomatik hızlı model (⚡ Gemini Helium Low — ~1-2 sn)", isOn: $coordinator.fastModelForQuickTasks)
 
                     Button("Yeni Antigravity Sohbeti Başlat") {
                         coordinator.resetAntigravityConversation()

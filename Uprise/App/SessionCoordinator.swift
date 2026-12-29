@@ -108,6 +108,14 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    /// Automatically uses fast `Gemini Helium (Low)` (~1-2s) for Quick Mode voice/text tasks,
+    /// reserving heavy models (e.g. Gemini Neon XHigh) for multi-step Project Mode tasks.
+    @Published public var fastModelForQuickTasks: Bool {
+        didSet {
+            UserDefaults.standard.set(fastModelForQuickTasks, forKey: Keys.fastQuickModel)
+        }
+    }
+
     /// When true, spoken speech is transcribed and displayed on HUD & MenuBar WITHOUT dispatching to Antigravity (easy mic/accuracy test).
     @Published public var voiceTestOnlyMode: Bool = false
 
@@ -177,6 +185,7 @@ public final class SessionCoordinator: ObservableObject {
         static let workspacePath = "uprise.workspacePath"
         static let keepHUDVisible = "uprise.keepHUDAlwaysVisible"
         static let autoWatchScreen = "uprise.autoWatchScreen"
+        static let fastQuickModel = "uprise.fastModelForQuickTasks"
     }
 
     public init() {
@@ -197,6 +206,7 @@ public final class SessionCoordinator: ObservableObject {
         let savedWorkspace = UserDefaults.standard.string(forKey: Keys.workspacePath) ?? ""
         let savedKeepHUD = UserDefaults.standard.object(forKey: Keys.keepHUDVisible) as? Bool ?? true
         let savedAutoWatch = UserDefaults.standard.object(forKey: Keys.autoWatchScreen) as? Bool ?? true
+        let savedFastQuick = UserDefaults.standard.object(forKey: Keys.fastQuickModel) as? Bool ?? true
 
         self.aiBackendMode = savedBackend
         self.desktopRelayTarget = savedRelay
@@ -210,6 +220,7 @@ public final class SessionCoordinator: ObservableObject {
         self.workspacePath = savedWorkspace
         self.keepHUDAlwaysVisible = savedKeepHUD
         self.autoWatchScreen = savedAutoWatch
+        self.fastModelForQuickTasks = savedFastQuick
 
         self.regionZoomer = RegionZoomer(screenStreamer: screenStreamer, mapper: mapper)
         self.micStreamer = MicStreamer(mode: savedVoice)
@@ -492,8 +503,13 @@ public final class SessionCoordinator: ObservableObject {
         // 7. Start localhost Antigravity MCP JSON-RPC endpoint (127.0.0.1:47891)
         _ = antigravityMCPServer.startLocalhostServer()
 
-        // 8. Detect local Antigravity Pro CLI / App / IDE installation (zero API key!)
+        // 8. Detect local Antigravity Pro CLI / App / IDE installation and pre-warm shared CLI server for instant replies!
         self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
+        if aiBackendMode == .antigravityPro && localAntigravityStatus.cliPath != nil {
+            Task.detached(priority: .utility) {
+                await AntigravityBridgeClient.warmUpSharedServer()
+            }
+        }
 
         // 9. Refresh TCC permissions & start hardware listeners + live screen watching immediately if granted
         let perms = await permissionManager.refreshPermissions()
@@ -820,14 +836,25 @@ public final class SessionCoordinator: ObservableObject {
         killSwitch.clearHalt()
         killSwitch.setAgentActive(true)
         isTaskRunning = true
-        lastStatusSummary = "Antigravity Pro çalışıyor..."
+
+        // Smart Speed Routing: Quick Mode tasks run on fast Gemini Helium (Low) (~1-2s),
+        // while Project Mode tasks use the user's heavyweight selected model (e.g. Gemini Neon XHigh).
+        let routing = IntentRouter().classify(prompt)
+        let effectiveModel: String? = (routing.mode == .quick && fastModelForQuickTasks)
+            ? AntigravityBridgeClient.fastQuickModeModel
+            : nil
+        let modelTag = (effectiveModel != nil) ? "⚡ Helium" : "🧠 \(antigravityModelName)"
+
+        lastStatusSummary = "\(modelTag) çalışıyor..."
         powerManager.acquire(reason: "Uprise → Antigravity Pro görevi")
-        hudBridge.publish(.shortStatus("Antigravity'ye iletildi..."))
+        hudBridge.publish(.shortStatus("\(modelTag) yanıtlıyor..."))
 
         let profile = executionProfile
         let workDir = workspacePath
         let bridge = antigravityBridge
         let hud = hudBridge
+        let latestSavedScreen = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".uprise/live_context/latest_screen.jpg").path
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -839,27 +866,27 @@ public final class SessionCoordinator: ObservableObject {
                 }
             }
 
-            // Capture optional read-only screen + AX snapshot so Antigravity knows what's on screen right now.
-            var screenshotPath: String?
-            if self.permissionManager.status.screenRecording,
-               let frame = try? await self.screenStreamer.captureForcedFrame() {
-                let ctxDir = URL(fileURLWithPath: NSHomeDirectory())
-                    .appendingPathComponent(".uprise/live_context", isDirectory: true)
-                try? FileManager.default.createDirectory(at: ctxDir, withIntermediateDirectories: true)
-                let fileURL = ctxDir.appendingPathComponent("latest_screen.jpg")
-                try? frame.jpegData.write(to: fileURL, options: .atomic)
-                screenshotPath = fileURL.path
-            }
-            let axSummary = self.accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 25)
+            // Use already-cached live frame instantaneously (ZERO screenshot wait latency before sending!).
+            let screenshotPath: String? = FileManager.default.fileExists(atPath: latestSavedScreen)
+                ? latestSavedScreen
+                : nil
+            let axSummary = self.accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 12)
 
             do {
                 let streamedAccumulator = OSAllocatedUnfairLock(initialState: "")
                 let finalResponse = try await bridge.runPrompt(
                     prompt,
                     profile: profile,
+                    overrideModel: effectiveModel,
                     workspaceDirectory: workDir.isEmpty ? nil : workDir,
                     screenshotPath: screenshotPath,
                     accessibilitySummary: axSummary,
+                    onStatusUpdate: { status in
+                        let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
+                        if !alreadyHasText {
+                            hud.publish(.shortStatus(status))
+                        }
+                    },
                     onTextDelta: { delta in
                         let current = streamedAccumulator.withLock { acc -> String in
                             acc += delta
@@ -870,7 +897,7 @@ public final class SessionCoordinator: ObservableObject {
                         if trimmed.count <= 120 && !trimmed.contains("\n") {
                             hud.publish(.shortStatus(trimmed))
                         } else {
-                            hud.publish(.longNote(title: "Antigravity Pro", markdown: trimmed))
+                            hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmed))
                         }
                     }
                 )
@@ -879,9 +906,9 @@ public final class SessionCoordinator: ObservableObject {
                 if trimmedFinal.count <= 120 && !trimmedFinal.contains("\n") {
                     hud.publish(.shortStatus(trimmedFinal))
                 } else {
-                    hud.publish(.longNote(title: "Antigravity Pro", markdown: trimmedFinal))
+                    hud.publish(.longNote(title: "Antigravity (\(modelTag))", markdown: trimmedFinal))
                 }
-                self.lastStatusSummary = "Antigravity tamamladı"
+                self.lastStatusSummary = "Tamamlandı (\(modelTag))"
             } catch {
                 self.lastStatusSummary = "Hata: \(error.localizedDescription)"
                 hud.publish(.longNote(title: "Antigravity Bağlantı Hatası", markdown: error.localizedDescription))
