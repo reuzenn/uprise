@@ -103,6 +103,10 @@ private final class UpriseAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         UpriseAppRuntime.shared.launchBootstrapAndWizard()
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        UpriseAppRuntime.shared.coordinator.shutdownSynchronously()
+    }
 }
 
 struct UpriseDesktopApp: App {

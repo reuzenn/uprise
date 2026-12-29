@@ -630,15 +630,35 @@ public final class AntigravityMCPServer: @unchecked Sendable {
     ) async throws -> [String: Any] {
         // Use fast compact 1280px / 0.62 JPEG config for rapid vision uploads (zoom_region remains full Retina).
         screenStreamer.updateConfig(ScreenStreamConfig(maxLongEdgePixels: 1280, jpegQuality: 0.62))
-        let frame = try await screenStreamer.captureForcedFrame(displayID: displayID)
         let ax = accessibilityInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 30) ?? ""
         let header = prefixText.map { "\($0)\n" } ?? ""
-        return [
-            "content": [
-                ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
-                ["type": "text", "text": "\(header)Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
+
+        do {
+            let frame = try await screenStreamer.captureForcedFrame(displayID: displayID)
+            return [
+                "content": [
+                    ["type": "image", "data": frame.jpegData.base64EncodedString(), "mimeType": "image/jpeg"],
+                    ["type": "text", "text": "\(header)Display \(frame.displayID) (\(frame.width)x\(frame.height))\n\(ax)"]
+                ]
             ]
-        ]
+        } catch {
+            // Fallback: if headless child process hits a TCC quirk, reuse fresh frame written by live Uprise GUI.
+            let liveShotURL = URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent(".uprise/live_context/latest_screen.jpg")
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: liveShotURL.path),
+               let modDate = attrs[.modificationDate] as? Date,
+               Date().timeIntervalSince(modDate) < 10.0,
+               let data = try? Data(contentsOf: liveShotURL),
+               !data.isEmpty {
+                return [
+                    "content": [
+                        ["type": "image", "data": data.base64EncodedString(), "mimeType": "image/jpeg"],
+                        ["type": "text", "text": "\(header)Live cached frame\n\(ax)"]
+                    ]
+                ]
+            }
+            throw error
+        }
     }
 
     private func executeBatchAction(action: String, args: [String: Any]) async -> (ok: Bool, message: String) {

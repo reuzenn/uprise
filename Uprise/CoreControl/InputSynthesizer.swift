@@ -356,33 +356,19 @@ public final class InputSynthesizer: @unchecked Sendable {
             throw InputSynthesisError.unknownKey(key)
         }
         var flags = Self.eventFlags(for: modifiers)
-        // macOS HID arrow / navigation keys require .maskSecondaryFn + .maskNumericPad so WindowServer & Dock
-        // reliably recognize Mission Control and Space-switching shortcuts (Ctrl+Left/Right/Up/Down).
+        // Arrow / navigation keys include .maskSecondaryFn + .maskNumericPad on macOS HID.
+        // NEVER post synthetic .keyDown/.keyUp for modifier virtual keys (kVK_Command/kVK_Control),
+        // because macOS uses .flagsChanged for modifiers and posting .keyDown sticks global HID modifiers.
         if Self.isArrowOrNavigationKey(keyCode) {
             flags.insert(.maskSecondaryFn)
             flags.insert(.maskNumericPad)
         }
 
-        let modifierKeyCodes = Self.modifierVirtualKeyCodes(for: modifiers)
-        var runningFlags: CGEventFlags = []
-        for modCode in modifierKeyCodes {
-            try ensureNotHalted()
-            runningFlags.insert(Self.flagForModifierKeyCode(modCode))
-            try postKeyEvent(keyCode: modCode, keyDown: true, flags: runningFlags)
-            try await Task.sleep(for: .milliseconds(12))
-        }
-
         try ensureNotHalted()
         try postKeyEvent(keyCode: keyCode, keyDown: true, flags: flags)
-        try await Task.sleep(for: .milliseconds(32))
+        try await Task.sleep(for: .milliseconds(28))
         try ensureNotHalted()
         try postKeyEvent(keyCode: keyCode, keyDown: false, flags: flags)
-
-        for modCode in modifierKeyCodes.reversed() {
-            try await Task.sleep(for: .milliseconds(10))
-            runningFlags.remove(Self.flagForModifierKeyCode(modCode))
-            try postKeyEvent(keyCode: modCode, keyDown: false, flags: runningFlags)
-        }
     }
 
     // MARK: - Private Helpers
@@ -464,6 +450,7 @@ public final class InputSynthesizer: @unchecked Sendable {
               ) else {
             throw InputSynthesisError.eventCreationFailed
         }
+        event.flags = []
         event.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataValue)
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
@@ -482,6 +469,8 @@ public final class InputSynthesizer: @unchecked Sendable {
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
                 throw InputSynthesisError.eventCreationFailed
             }
+            down.flags = []
+            up.flags = []
             down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataValue)
             up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataValue)
             down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
@@ -584,35 +573,6 @@ public final class InputSynthesizer: @unchecked Sendable {
             CGKeyCode(kVK_PageDown)
         ]
         return navCodes.contains(keyCode)
-    }
-
-    private static func modifierVirtualKeyCodes(for modifiers: [String]) -> [CGKeyCode] {
-        var codes: [CGKeyCode] = []
-        for mod in modifiers {
-            switch mod.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
-            case "ctrl", "control":
-                codes.append(CGKeyCode(kVK_Control))
-            case "opt", "option", "alt":
-                codes.append(CGKeyCode(kVK_Option))
-            case "shift":
-                codes.append(CGKeyCode(kVK_Shift))
-            case "cmd", "command", "meta", "super":
-                codes.append(CGKeyCode(kVK_Command))
-            default:
-                break
-            }
-        }
-        return codes
-    }
-
-    private static func flagForModifierKeyCode(_ code: CGKeyCode) -> CGEventFlags {
-        switch Int(code) {
-        case kVK_Control: return .maskControl
-        case kVK_Option: return .maskAlternate
-        case kVK_Shift: return .maskShift
-        case kVK_Command: return .maskCommand
-        default: return []
-        }
     }
 
     public static func virtualKeyCode(for key: String) -> CGKeyCode? {

@@ -43,6 +43,14 @@ public final class SessionCoordinator: ObservableObject {
         didSet {
             UserDefaults.standard.set(antigravityModelName, forKey: Keys.antigravityModel)
             antigravityBridge.setPreferredModel(antigravityModelName)
+            if didBootstrap && aiBackendMode == .antigravityPro && !isTaskRunning {
+                let profile = executionProfile
+                let workDir = workspacePath
+                let bridge = antigravityBridge
+                Task.detached(priority: .utility) {
+                    bridge.warmUpPersistentSession(profile: profile, workspaceDirectory: workDir.isEmpty ? nil : workDir)
+                }
+            }
         }
     }
 
@@ -374,10 +382,15 @@ public final class SessionCoordinator: ObservableObject {
                 onPartialTranscript: { [weak self] partial in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.liveVoiceTranscript = partial
-                        self.pushHUDTelemetry()
-                        // Keep HUD in `.listening` state so Stop/Send & Cancel buttons remain clickable!
-                        self.hudBridge.publish(.listening(level: 0.45))
+                        if self.liveVoiceTranscript != partial {
+                            self.liveVoiceTranscript = partial
+                            self.pushHUDTelemetry()
+                        }
+                        if case .listening = self.hudBridge.currentState {
+                            // Already in listening pill — telemetry update alone renders live transcript with zero flicker!
+                        } else {
+                            self.hudBridge.publish(.listening(level: 0.40))
+                        }
                     }
                 },
                 onFinalTranscript: { [weak self] transcript in
@@ -419,7 +432,11 @@ public final class SessionCoordinator: ObservableObject {
                         guard let self else { return }
                         self.liveMicLevel = level
                         if active {
-                            self.hudBridge.publish(.listening(level: level))
+                            if case .listening = self.hudBridge.currentState {
+                                self.floatingPanel?.updateListeningLevel(level)
+                            } else {
+                                self.hudBridge.publish(.listening(level: level))
+                            }
                         }
                     }
                 },
@@ -475,11 +492,15 @@ public final class SessionCoordinator: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasWatching = self.isScreenWatching
                 self.isScreenWatching = true
                 self.watchedFrameCount += 1
                 let pct = String(format: "%.1f", frame.diffFraction * 100.0)
                 self.lastScreenSummary = "\(frame.width)×\(frame.height) • #\(self.watchedFrameCount) (fark %\(pct))"
-                self.pushHUDTelemetry()
+                // Only update HUD telemetry when watching state actually changes (avoids 1 FPS SwiftUI HUD redraws).
+                if !wasWatching {
+                    self.pushHUDTelemetry()
+                }
             }
 
             Task {
@@ -505,11 +526,14 @@ public final class SessionCoordinator: ObservableObject {
         // 7. Start localhost Antigravity MCP JSON-RPC endpoint (127.0.0.1:47891)
         _ = antigravityMCPServer.startLocalhostServer()
 
-        // 8. Detect local Antigravity Pro CLI / App / IDE installation and pre-warm shared CLI server for instant replies!
+        // 8. Detect local Antigravity Pro CLI / App / IDE installation and pre-warm persistent stream-json worker!
         self.localAntigravityStatus = await AntigravityBridgeClient.detectInstallation()
         if aiBackendMode == .antigravityPro && localAntigravityStatus.cliPath != nil {
+            let profile = executionProfile
+            let workDir = workspacePath
+            let bridge = antigravityBridge
             Task.detached(priority: .utility) {
-                await AntigravityBridgeClient.warmUpSharedServer()
+                bridge.warmUpPersistentSession(profile: profile, workspaceDirectory: workDir.isEmpty ? nil : workDir)
             }
         }
 
@@ -668,7 +692,7 @@ public final class SessionCoordinator: ObservableObject {
         floatingPanel?.updateTelemetry(
             FloatingHUDTelemetry(
                 isScreenWatching: isScreenWatching,
-                watchedFrameCount: watchedFrameCount,
+                watchedFrameCount: 0,
                 backendLabel: aiBackendMode.rawValue,
                 alwaysShowIdlePill: keepHUDAlwaysVisible,
                 liveTranscript: liveVoiceTranscript
@@ -715,6 +739,14 @@ public final class SessionCoordinator: ObservableObject {
 
     public func resetAntigravityConversation() {
         antigravityBridge.resetConversation()
+        if aiBackendMode == .antigravityPro && localAntigravityStatus.cliPath != nil {
+            let profile = executionProfile
+            let workDir = workspacePath
+            let bridge = antigravityBridge
+            Task.detached(priority: .utility) {
+                bridge.warmUpPersistentSession(profile: profile, workspaceDirectory: workDir.isEmpty ? nil : workDir)
+            }
+        }
         hudBridge.publish(.shortStatus("Yeni Antigravity sohbeti başlatıldı."))
     }
 
@@ -816,18 +848,23 @@ public final class SessionCoordinator: ObservableObject {
         return AntigravityMCPServer.generateAntigravityMCPConfigSnippet(executablePath: execPath)
     }
 
-    public func shutdown() async {
+    /// Synchronous emergency teardown called from `applicationWillTerminate` so NO orphan `agy` or MCP processes survive!
+    public func shutdownSynchronously() {
         activeTask?.cancel()
-        antigravityBridge.cancelRunningTurn()
+        antigravityBridge.shutdown()
         powerManager.release()
         killSwitch.stop()
         micStreamer.stop()
         voiceRecognizer.stop()
+        antigravityMCPServer.stopLocalhostServer()
+        hudBridge.stop()
+    }
+
+    public func shutdown() async {
+        shutdownSynchronously()
         await screenStreamer.stopStreaming()
         await dynamicMCPHost.stopAllServers()
         await geminiClient.disconnect()
-        antigravityMCPServer.stopLocalhostServer()
-        hudBridge.stop()
     }
 
     // MARK: - Execution Modes
@@ -890,8 +927,11 @@ public final class SessionCoordinator: ObservableObject {
                 axInspector.inspectFrontmostApplication()?.formattedContextSummary(maxElements: 12)
             }.value
 
+            // Guard against cancellation/replacement while AX inspection was in flight (prevents duplicate concurrent runs!).
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
+
             do {
-                let streamedAccumulator = OSAllocatedUnfairLock(initialState: "")
+                let streamStateLock = OSAllocatedUnfairLock(initialState: (text: "", lastPublishUptime: 0.0, lastStatus: ""))
                 let finalResponse = try await bridge.runPrompt(
                     prompt,
                     profile: profile,
@@ -905,29 +945,36 @@ public final class SessionCoordinator: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.activeRunID == runID else { return }
                             self.lastStatusSummary = "\(actualModel) çalışıyor..."
-                            let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
+                            let alreadyHasText = streamStateLock.withLock { !$0.text.isEmpty }
                             if !alreadyHasText {
                                 hud.publish(.shortStatus("\(actualModel) düşünüyor..."))
                             }
                         }
                     },
                     onStatusUpdate: { [weak self] status in
+                        let shouldEmit = streamStateLock.withLock { state -> Bool in
+                            guard state.text.isEmpty, state.lastStatus != status else { return false }
+                            state.lastStatus = status
+                            return true
+                        }
+                        guard shouldEmit else { return }
                         Task { @MainActor [weak self] in
                             guard let self, self.activeRunID == runID else { return }
-                            let alreadyHasText = streamedAccumulator.withLock { !$0.isEmpty }
-                            if !alreadyHasText {
-                                let label = activeModelLabelLock.withLock { $0 }
-                                hud.publish(.shortStatus("\(label): \(status)"))
-                            }
+                            let label = activeModelLabelLock.withLock { $0 }
+                            hud.publish(.shortStatus("\(label): \(status)"))
                         }
                     },
                     onTextDelta: { [weak self] delta in
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let snapshot = streamStateLock.withLock { state -> String? in
+                            state.text += delta
+                            guard (now - state.lastPublishUptime) >= 0.14 else { return nil }
+                            state.lastPublishUptime = now
+                            return state.text
+                        }
+                        guard let current = snapshot else { return }
                         Task { @MainActor [weak self] in
                             guard let self, self.activeRunID == runID else { return }
-                            let current = streamedAccumulator.withLock { acc -> String in
-                                acc += delta
-                                return acc
-                            }
                             let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty else { return }
                             let label = activeModelLabelLock.withLock { $0 }

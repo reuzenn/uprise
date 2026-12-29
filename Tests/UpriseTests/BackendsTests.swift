@@ -184,6 +184,26 @@ struct BackendsTests {
         {"event":"result","result":{"conversation_id":"","status":"ERROR","error":"Oturum hatası"}}
         """.utf8)
         #expect(AntigravityBridgeClient.parseStreamJSONLine(errLine) == .failed("Oturum hatası"))
+
+        // Tool status updates emit clean Turkish labels only when ACTIVE (never spamming on DONE).
+        let activeTool = Data("""
+        {"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"uprise_click"}}
+        """.utf8)
+        #expect(AntigravityBridgeClient.parseStreamJSONLine(activeTool) == .statusUpdate("Fare tıklanıyor..."))
+
+        let doneTool = Data("""
+        {"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"uprise_click"}}
+        """.utf8)
+        #expect(AntigravityBridgeClient.parseStreamJSONLine(doneTool) == nil)
+
+        // Persistent stream-json input encoder produces valid newline-terminated NDJSON with event="user".
+        let encoded = try #require(AntigravityBridgeClient.encodeStreamUserMessage("Safari'yi aç"))
+        #expect(encoded.last == 0x0A)
+        let decoded = try #require(try JSONSerialization.jsonObject(with: encoded.dropLast()) as? [String: Any])
+        #expect(decoded["event"] as? String == "user")
+        let msgObj = try #require(decoded["message"] as? [String: Any])
+        #expect(msgObj["content"] as? String == "Safari'yi aç")
+
         #expect(AIBackendMode.antigravityPro.requiresAPIKey == false)
         #expect(AIBackendMode.antigravityAppRelay.requiresAPIKey == false)
         #expect(AIBackendMode.geminiLiveAPI.requiresAPIKey == true)

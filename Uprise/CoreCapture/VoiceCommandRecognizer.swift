@@ -78,6 +78,7 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         var lastVoiceActivityAt: TimeInterval = 0
         var utteranceStartedAt: TimeInterval = 0
         var latestTranscript: String = ""
+        var activeUtteranceID: UInt64 = 0
         var vadThreshold: Float = 0.018
         var inputFormatDescription: String = "Hazır değil"
         var callbacks = Callbacks()
@@ -439,12 +440,14 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
         activeRequestLock.withLock { $0 = requestBox }
 
         let startedNow = ProcessInfo.processInfo.systemUptime
-        lock.withLock { state in
+        let myUtteranceID = lock.withLock { state -> UInt64 in
+            state.activeUtteranceID &+= 1
             state.isIntentionallyStopping = false
             state.isCapturingSpeech = true
             state.latestTranscript = ""
             state.utteranceStartedAt = startedNow
             state.lastVoiceActivityAt = startedNow
+            return state.activeUtteranceID
         }
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -453,34 +456,46 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
                 let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isFinal = result.isFinal
                 let nowTick = ProcessInfo.processInfo.systemUptime
-                let partialCB = self.lock.withLock { state -> (@Sendable (String) -> Void)? in
+                let update = self.lock.withLock { state -> (valid: Bool, partialCB: (@Sendable (String) -> Void)?) in
+                    guard state.isCapturingSpeech,
+                          !state.isIntentionallyStopping,
+                          state.activeUtteranceID == myUtteranceID else {
+                        return (false, nil)
+                    }
                     if !text.isEmpty && text != state.latestTranscript {
                         state.latestTranscript = text
                         state.lastVoiceActivityAt = nowTick
                     }
-                    return state.callbacks.onPartialTranscript
+                    return (true, state.callbacks.onPartialTranscript)
                 }
-                if !text.isEmpty, let partialCB {
+                guard update.valid else { return }
+                if !text.isEmpty, let partialCB = update.partialCB {
                     self.emitQueue.async { partialCB(text) }
                 }
                 if isFinal {
                     self.controlQueue.async { [weak self] in
-                        self?.finishCurrentUtterance(commitTranscript: true)
+                        self?.finishCurrentUtterance(commitTranscript: true, expectedUtteranceID: myUtteranceID)
                     }
                 }
             } else if let error {
                 let nsErr = error as NSError
-                let (intentional, hasText, errCB) = self.lock.withLock { state -> (Bool, Bool, (@Sendable (String) -> Void)?) in
-                    (state.isIntentionallyStopping, !state.latestTranscript.isEmpty, state.callbacks.onError)
+                let check = self.lock.withLock { state -> (valid: Bool, hasText: Bool, errCB: (@Sendable (String) -> Void)?) in
+                    guard state.isCapturingSpeech,
+                          !state.isIntentionallyStopping,
+                          state.activeUtteranceID == myUtteranceID else {
+                        return (false, false, nil)
+                    }
+                    return (true, !state.latestTranscript.isEmpty, state.callbacks.onError)
                 }
+                guard check.valid else { return }
                 // Surface genuine recognition failures (ignore benign user-initiated cancellations).
                 let isCancelCode = (nsErr.code == 216 || nsErr.code == 301 || nsErr.code == 1110)
-                if !intentional && !isCancelCode && !hasText, let errCB {
+                if !isCancelCode && !check.hasText, let errCB = check.errCB {
                     let msg = "Ses tanıma hatası (\(nsErr.code)): \(error.localizedDescription)"
                     self.emitQueue.async { errCB(msg) }
                 }
                 self.controlQueue.async { [weak self] in
-                    self?.finishCurrentUtterance(commitTranscript: hasText)
+                    self?.finishCurrentUtterance(commitTranscript: check.hasText, expectedUtteranceID: myUtteranceID)
                 }
             }
         }
@@ -488,43 +503,56 @@ public final class VoiceCommandRecognizer: @unchecked Sendable {
 
     private func checkVADSilenceTimeout() {
         let now = ProcessInfo.processInfo.systemUptime
-        let action = lock.withLock { state -> (finish: Bool, commit: Bool) in
+        let action = lock.withLock { state -> (finish: Bool, commit: Bool, utteranceID: UInt64) in
             guard state.isCapturingSpeech, !state.isPushToTalkPressed else {
-                return (false, false)
+                return (false, false, state.activeUtteranceID)
             }
 
             let silenceDuration = now - state.lastVoiceActivityAt
             let totalDuration = now - state.utteranceStartedAt
 
-            // 1. Toggle / HUD-button single-shot tap: snappy 0.95s end-of-speech commit, or cancel after 5.5s if nothing spoken.
+            // 1. Toggle / HUD-button single-shot tap: 1.55s natural pause commit (never cuts mid-sentence), or cancel after 6.0s if silent.
             if state.isToggleListening {
-                if !state.latestTranscript.isEmpty && silenceDuration >= 0.95 {
-                    return (true, true)
+                if !state.latestTranscript.isEmpty && silenceDuration >= 1.55 {
+                    return (true, true, state.activeUtteranceID)
                 }
-                if state.latestTranscript.isEmpty && totalDuration >= 5.5 {
-                    return (true, false)
+                if state.latestTranscript.isEmpty && totalDuration >= 6.0 {
+                    return (true, false, state.activeUtteranceID)
                 }
-                return (false, false)
+                return (false, false, state.activeUtteranceID)
             }
 
-            // 2. Auto-VAD mode: snappy 0.95s commit after user finishes speaking, or abort after 2.8s if empty.
+            // 2. Auto-VAD mode: 1.55s natural end-of-speech commit, or abort after 3.2s if empty.
             if state.mode == .autoVAD {
-                if !state.latestTranscript.isEmpty && silenceDuration >= 0.95 {
-                    return (true, true)
+                if !state.latestTranscript.isEmpty && silenceDuration >= 1.55 {
+                    return (true, true, state.activeUtteranceID)
                 }
-                if state.latestTranscript.isEmpty && silenceDuration >= 2.8 {
-                    return (true, false)
+                if state.latestTranscript.isEmpty && silenceDuration >= 3.2 {
+                    return (true, false, state.activeUtteranceID)
                 }
             }
-            return (false, false)
+            return (false, false, state.activeUtteranceID)
         }
         if action.finish {
-            finishCurrentUtterance(commitTranscript: action.commit)
+            finishCurrentUtterance(commitTranscript: action.commit, expectedUtteranceID: action.utteranceID)
         }
     }
 
-    private func finishCurrentUtterance(commitTranscript: Bool) {
-        lock.withLock { $0.isIntentionallyStopping = true }
+    private func finishCurrentUtterance(commitTranscript: Bool, expectedUtteranceID: UInt64? = nil) {
+        let shouldProceed = lock.withLock { state -> Bool in
+            if let expected = expectedUtteranceID, state.activeUtteranceID != expected {
+                return false
+            }
+            if !state.isCapturingSpeech && !state.isToggleListening {
+                return false
+            }
+            // Immediately invalidate activeUtteranceID so late SFSpeech callbacks can NEVER double-commit.
+            state.activeUtteranceID &+= 1
+            state.isIntentionallyStopping = true
+            return true
+        }
+        guard shouldProceed else { return }
+
         activeRequestLock.withLock { $0 = nil }
         recognitionRequest?.endAudio()
         recognitionRequest = nil

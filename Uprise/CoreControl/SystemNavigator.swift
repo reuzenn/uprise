@@ -40,19 +40,35 @@ public final class SystemNavigator: Sendable {
             return NavigationOutcome(success: false, method: "none", message: "Boş uygulama adı.")
         }
 
-        // 1. Check already-running applications first for instant focus.
+        // 1. Check already-running applications first; use NSWorkspace.openApplication(at:) so macOS sends a
+        // native `reopen` (`rapp`) event (reopening closed/minimized windows and switching Spaces cleanly).
         let runningMatch: (bundleID: String?, url: URL?, name: String)? = await MainActor.run {
             let apps = NSWorkspace.shared.runningApplications
             if let match = apps.first(where: {
                 $0.bundleIdentifier?.caseInsensitiveCompare(trimmed) == .orderedSame ||
                 $0.localizedName?.caseInsensitiveCompare(trimmed) == .orderedSame
             }) {
-                match.activate(options: [.activateAllWindows])
+                if match.bundleURL == nil {
+                    match.activate(options: [.activateAllWindows])
+                }
                 return (match.bundleIdentifier, match.bundleURL, match.localizedName ?? trimmed)
             }
             return nil
         }
         if let runningMatch {
+            if let appURL = runningMatch.url {
+                let reopened = await launchApplication(at: appURL, method: "NSWorkspace.reopen")
+                if reopened.success {
+                    return reopened
+                }
+            }
+            await MainActor.run {
+                if let app = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.bundleIdentifier == runningMatch.bundleID
+                }) {
+                    app.activate(options: [.activateAllWindows])
+                }
+            }
             return NavigationOutcome(
                 success: true,
                 method: "NSRunningApplication.activate",
@@ -250,23 +266,23 @@ public final class SystemNavigator: Sendable {
         var usedFallback = false
         for i in 0..<steps {
             let beforeWindows = Self.currentOnScreenWindowSignature()
-            try await synthesizer.pressShortcut(key: arrowKey, modifiers: ["ctrl"])
-            try await Task.sleep(for: .milliseconds(280))
+            // System Events Control+Arrow reliably triggers WindowServer Space transitions without ever touching HID modifier state.
+            let scriptResult = try? await runAppleScript("tell application \"System Events\" to key code \(appleScriptKeyCode) using control down")
+            try await Task.sleep(for: .milliseconds(340))
 
-            // If WindowServer/Dock ignored HID Ctrl+Arrow on this macOS build, fall back seamlessly to System Events.
             let afterWindows = Self.currentOnScreenWindowSignature()
-            if beforeWindows == afterWindows {
+            if scriptResult == nil || beforeWindows == afterWindows {
                 usedFallback = true
-                _ = try? await runAppleScript("tell application \"System Events\" to key code \(appleScriptKeyCode) using control down")
-                try await Task.sleep(for: .milliseconds(360))
+                try await synthesizer.pressShortcut(key: arrowKey, modifiers: ["ctrl"])
+                try await Task.sleep(for: .milliseconds(320))
             } else if i + 1 < steps {
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(160))
             }
         }
 
         return NavigationOutcome(
             success: true,
-            method: usedFallback ? "SystemEvents.Ctrl+\(arrowKey)" : "HID.Ctrl+\(arrowKey)",
+            method: usedFallback ? "HID.Ctrl+\(arrowKey)" : "SystemEvents.Ctrl+\(arrowKey)",
             message: "Masaüstü \(steps) adım \(label) değiştirildi."
         )
     }

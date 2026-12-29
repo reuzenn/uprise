@@ -68,6 +68,7 @@ public struct FloatingHUDTelemetry: Sendable, Equatable {
 private final class FloatingHUDViewModel: ObservableObject {
     @Published var state: UpriseHUDState = .idle
     @Published var telemetry = FloatingHUDTelemetry()
+    @Published var liveAudioLevel: Float = 0.0
     @Published var allowPermanentDelete: Bool = false
     var actions = FloatingHUDActions()
 }
@@ -191,7 +192,8 @@ private struct FloatingHUDContentView: View {
                 .help("Uprise Ayarları ve İzinler")
             }
 
-        case .listening(let level):
+        case .listening(let fallbackLevel):
+            let level = max(fallbackLevel, viewModel.liveAudioLevel)
             HStack(spacing: 9) {
                 // Live 5-bar mic equalizer ALWAYS visible so user instantly verifies mic hears them!
                 HStack(alignment: .center, spacing: 2.5) {
@@ -201,7 +203,6 @@ private struct FloatingHUDContentView: View {
                         Capsule()
                             .fill(level > 0.06 ? Color.cyan : Color.white.opacity(0.35))
                             .frame(width: 3, height: CGFloat(5.0 + barLevel * 14.0))
-                            .animation(.easeOut(duration: 0.08), value: level)
                     }
                 }
                 .frame(width: 24, height: 20)
@@ -448,6 +449,7 @@ public final class FloatingStatusPanel: NSPanel {
     private let mapper = CoordinateMapper()
     private var autoHideTask: Task<Void, Never>?
     private var lastShouldShowLocally: Bool = true
+    private var lastAppliedSize: CGSize = .zero
 
     public init(actions: FloatingHUDActions = FloatingHUDActions()) {
         self.viewModel.actions = actions
@@ -496,8 +498,17 @@ public final class FloatingStatusPanel: NSPanel {
         viewModel.actions = actions
     }
 
-    /// Updates ambient telemetry (screen watch dot, frame count, always-visible preference) and refreshes visibility.
+    /// Lightweight 12 Hz equalizer-only update that NEVER triggers window resizing, display queries, or IPC.
+    public func updateListeningLevel(_ level: Float) {
+        guard case .listening = viewModel.state else { return }
+        if abs(viewModel.liveAudioLevel - level) >= 0.015 {
+            viewModel.liveAudioLevel = level
+        }
+    }
+
+    /// Updates ambient telemetry (screen watch dot, live transcript, always-visible preference) without frame jitter.
     public func updateTelemetry(_ telemetry: FloatingHUDTelemetry) {
+        guard viewModel.telemetry != telemetry else { return }
         let visibilityChanged = (viewModel.telemetry.alwaysShowIdlePill != telemetry.alwaysShowIdlePill)
         viewModel.telemetry = telemetry
         if visibilityChanged || (viewModel.state == .idle && telemetry.alwaysShowIdlePill && !isVisible) {
@@ -506,24 +517,31 @@ public final class FloatingStatusPanel: NSPanel {
     }
 
     /// Updates HUD state and respects DynaMac takeover (`shouldShowLocally == false` automatically hides panel).
+    /// Uses fixed discrete frame geometries per mode so text streaming & status changes NEVER shake or flicker the window.
     public func apply(state: UpriseHUDState, shouldShowLocally: Bool) {
         autoHideTask?.cancel()
         lastShouldShowLocally = shouldShowLocally
-        viewModel.state = state
+
+        if case .listening(let lvl) = state {
+            viewModel.liveAudioLevel = lvl
+        }
+        if viewModel.state != state {
+            viewModel.state = state
+        }
 
         guard shouldShowLocally else {
+            lastAppliedSize = .zero
             orderOut(nil)
             return
         }
 
         if case .idle = state, !viewModel.telemetry.alwaysShowIdlePill {
+            lastAppliedSize = .zero
             orderOut(nil)
             return
         }
 
         let expanded = state.requiresExpandedInteractiveCard
-        // Idle & listening pills keep micro-buttons clickable (without stealing focus thanks to .nonactivatingPanel);
-        // transient agent progress statuses pass clicks straight through.
         switch state {
         case .idle, .listening:
             self.ignoresMouseEvents = false
@@ -535,47 +553,44 @@ public final class FloatingStatusPanel: NSPanel {
             self.ignoresMouseEvents = false
         }
 
+        // Fixed stable sizes per mode — prevents overlapping CoreAnimation resize jitter when text streams!
         let targetSize: CGSize
         switch state {
         case .idle:
-            targetSize = CGSize(width: 310, height: 38)
+            targetSize = CGSize(width: 320, height: 38)
         case .listening:
-            let transcriptW = viewModel.telemetry.liveTranscript.isEmpty
-                ? 330
-                : min(560, max(340, CGFloat(viewModel.telemetry.liveTranscript.count) * 7.6 + 175))
-            targetSize = CGSize(width: transcriptW, height: 40)
-        case .shortStatus(let txt) where !expanded:
-            let estimatedW = min(560, max(230, CGFloat(txt.count) * 7.8 + 82))
-            targetSize = CGSize(width: estimatedW, height: 40)
-        case .projectProgress(_, _, let label):
-            let estimatedW = min(580, max(290, CGFloat(label.count) * 7.6 + 135))
-            targetSize = CGSize(width: estimatedW, height: 42)
+            targetSize = CGSize(width: 440, height: 42)
+        case .shortStatus where !expanded:
+            targetSize = CGSize(width: 440, height: 40)
+        case .projectProgress:
+            targetSize = CGSize(width: 460, height: 42)
         case .awaitingApproval(let req):
             let extraTargetHeight = CGFloat(min(req.destructiveTargets.count, 4) * 34)
             targetSize = CGSize(width: 520, height: min(390, 240 + extraTargetHeight))
         case .paused:
             targetSize = CGSize(width: 500, height: 240)
         case .longNote, .shortStatus:
-            targetSize = CGSize(width: 560, height: 330)
+            targetSize = CGSize(width: 560, height: 340)
         }
 
-        let targetFrame = computeTopCenterFrame(for: targetSize)
         if !isVisible {
+            let targetFrame = computeTopCenterFrame(for: targetSize)
             setFrame(targetFrame, display: true)
-            hostingView.frame = NSRect(origin: .zero, size: targetSize)
+            lastAppliedSize = targetSize
             alphaValue = 1.0
             orderFrontRegardless()
         } else {
-            let needsResize = abs(frame.width - targetFrame.width) > 8
-                || abs(frame.height - targetFrame.height) > 2
-            if needsResize {
+            let sizeChanged = abs(lastAppliedSize.width - targetSize.width) > 1
+                || abs(lastAppliedSize.height - targetSize.height) > 1
+            if sizeChanged {
+                let targetFrame = computeTopCenterFrame(for: targetSize)
+                lastAppliedSize = targetSize
+                // hostingView has autoresizingMask = [.width, .height], so never mutate hostingView.frame out of sync!
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.20
+                    ctx.duration = 0.18
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                     self.animator().setFrame(targetFrame, display: true)
-                    self.animator().alphaValue = 1.0
                 }
-                hostingView.frame = NSRect(origin: .zero, size: targetSize)
             }
         }
 

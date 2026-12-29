@@ -13,6 +13,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 INFO_PLIST="$ROOT_DIR/Config/Info.plist"
 ENTITLEMENTS="$ROOT_DIR/Config/Uprise.entitlements"
 CATALOG_JSON="$ROOT_DIR/Config/trusted_mcp_catalog.json"
+APP_ICON_ICNS="$ROOT_DIR/Config/AppIcon.icns"
 
 PREFERRED_CERT_NAME="${UPRISE_CODESIGN_IDENTITY:-Uprise Local Dev}"
 
@@ -36,6 +37,18 @@ cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$INFO_PLIST" "$CONTENTS_DIR/Info.plist"
 cp "$CATALOG_JSON" "$RESOURCES_DIR/trusted_mcp_catalog.json"
+
+# AppIcon.icns paketle (varsa Config/AppIcon.icns kopyala, yoksa AppIcon.appiconset'ten üret)
+APPICONSET_DIR="$ROOT_DIR/Uprise/Assets.xcassets/AppIcon.appiconset"
+if [[ -f "$APP_ICON_ICNS" ]]; then
+    cp "$APP_ICON_ICNS" "$RESOURCES_DIR/AppIcon.icns"
+elif [[ -d "$APPICONSET_DIR" ]]; then
+    TMP_ICONSET="$(mktemp -d)/AppIcon.iconset"
+    mkdir -p "$TMP_ICONSET"
+    cp "$APPICONSET_DIR"/icon_*.png "$TMP_ICONSET/"
+    iconutil -c icns "$TMP_ICONSET" -o "$RESOURCES_DIR/AppIcon.icns"
+    rm -rf "$(dirname "$TMP_ICONSET")"
+fi
 
 # SwiftPM resource bundles varsa kopyala
 for bundle in "$BIN_DIR"/*.bundle; do
